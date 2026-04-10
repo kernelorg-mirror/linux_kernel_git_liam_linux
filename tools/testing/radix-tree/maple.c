@@ -36629,6 +36629,184 @@ static inline int check_vma_modification(struct maple_tree *mt)
 	return 0;
 }
 
+/* The parent mark byte of the leaf holding @index. */
+static u8 *leaf_parent_marks(struct ma_state *mas, unsigned long index,
+			     unsigned char *pslot)
+{
+	struct maple_node *pnode;
+	enum maple_type ptype;
+
+	mas_set(mas, index);
+	MT_BUG_ON(mas->tree, !mas_walk(mas));
+	pnode = mte_parent(mas->node);
+	ptype = mas_parent_type(mas, mas->node);
+	*pslot = mte_parent_slot(mas->node);
+	return ma_marks(pnode, ptype);
+}
+
+static void *marks_rcu_reader(void *ptr)
+{
+	struct rcu_test_struct3 *test = ptr;
+	bool rev = !test->index;
+
+	rcu_register_thread();
+	while (!READ_ONCE(test->stop)) {
+		MA_STATE(mas, test->mt, rev ? 40 : 20, rev ? 40 : 20);
+		void *e;
+
+		rcu_read_lock();
+		if (rev)
+			e = mas_find_marked_rev(&mas, 0, MT_MARK_0);
+		else
+			e = mas_find_marked(&mas, ULONG_MAX, MT_MARK_0);
+		RCU_MT_BUG_ON(test, e != xa_mk_value(rev ? 1 : 3));
+		rcu_read_unlock();
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void check_marks_rcu_concurrent(struct maple_tree *mt)
+{
+	struct rcu_test_struct3 fwd = { .mt = mt, .index = 1 };
+	struct rcu_test_struct3 rev = { .mt = mt, .index = 0 };
+	pthread_t readers[2];
+	int i;
+
+	MT_BUG_ON(mt, mtree_store_range(mt, 10, 14, xa_mk_value(1),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_set_mark(mt, 10, MT_MARK_0));
+	MT_BUG_ON(mt, mtree_store_range(mt, 30, 34, xa_mk_value(2),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range(mt, 50, 54, xa_mk_value(3),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_set_mark(mt, 50, MT_MARK_0));
+
+	mt_set_in_rcu(mt);
+	MT_BUG_ON(mt, !mt_in_rcu(mt));
+
+	if (pthread_create(&readers[0], NULL, marks_rcu_reader, &fwd) ||
+	    pthread_create(&readers[1], NULL, marks_rcu_reader, &rev)) {
+		perror("creating mark reader thread");
+		exit(1);
+	}
+
+	for (i = 0; i < 50000 && !READ_ONCE(fwd.stop) &&
+	     !READ_ONCE(rev.stop); i++) {
+		unsigned int t = i & 1;
+
+		MT_BUG_ON(mt, mtree_store_range(mt, 30, t ? 32 : 34,
+						xa_mk_value(100 + t),
+						GFP_KERNEL));
+		if (t)
+			MT_BUG_ON(mt, mtree_store_range(mt, 33, 34,
+							xa_mk_value(200),
+							GFP_KERNEL));
+	}
+
+	WRITE_ONCE(fwd.stop, true);
+	WRITE_ONCE(rev.stop, true);
+	pthread_join(readers[0], NULL);
+	pthread_join(readers[1], NULL);
+	mt_validate(mt);
+
+	rcu_register_thread();
+	for (i = 0; i < 2; i++) {
+		struct maple_tree mt_m;
+		struct ma_state mas_r;
+		void *res;
+
+		mt_init_flags(&mt_m, MT_FLAGS_MARKS | MT_FLAGS_USE_RCU);
+		mas_init(&mas_r, &mt_m, 20);
+		MT_BUG_ON(&mt_m, mtree_store_range(&mt_m, 0, 10, xa_mk_value(1),
+						  GFP_KERNEL));
+		MT_BUG_ON(&mt_m, mtree_store_range(&mt_m, 20, 30, xa_mk_value(2),
+						  GFP_KERNEL));
+		MT_BUG_ON(&mt_m, mtree_set_mark(&mt_m, 0, MT_MARK_0));
+		MT_BUG_ON(&mt_m, mtree_set_mark(&mt_m, 20, MT_MARK_0));
+
+		rcu_read_lock();
+		MT_BUG_ON(&mt_m, mas_walk(&mas_r) != xa_mk_value(2));
+		MT_BUG_ON(&mt_m, mtree_store_range(&mt_m, 0, ULONG_MAX, NULL,
+						  GFP_KERNEL));
+		if (i == 0) {
+			res = mas_find_marked(&mas_r, ULONG_MAX, MT_MARK_0);
+			MT_BUG_ON(&mt_m, res != NULL || !mas_is_none(&mas_r));
+			res = mas_find_marked(&mas_r, ULONG_MAX, MT_MARK_0);
+			MT_BUG_ON(&mt_m, res != NULL || !mas_is_none(&mas_r));
+		} else {
+			res = mas_find_marked_rev(&mas_r, 0, MT_MARK_0);
+			MT_BUG_ON(&mt_m, res != NULL || !mas_is_none(&mas_r));
+			res = mas_find_marked_rev(&mas_r, 0, MT_MARK_0);
+			MT_BUG_ON(&mt_m, res != NULL || !mas_is_none(&mas_r));
+		}
+		rcu_read_unlock();
+		mtree_destroy(&mt_m);
+		rcu_barrier();
+	}
+	rcu_unregister_thread();
+}
+
+static void check_marks_rcu(void)
+{
+	struct maple_tree rcu_tree;
+
+	mt_init_flags(&rcu_tree, MT_FLAGS_MARKS | MT_FLAGS_USE_RCU);
+	check_marks_rcu_concurrent(&rcu_tree);
+	mtree_destroy(&rcu_tree);
+	rcu_barrier();
+}
+
+/* Verify marked search skips unmarked subtrees by parent mark byte alone. */
+static void check_marks_prune(struct maple_tree *mt)
+{
+	unsigned long i;
+	unsigned char pslot;
+	u8 *pmarks;
+	MA_STATE(mas, mt, 0, 0);
+
+	for (i = 0; i < 2000; i++)
+		MT_BUG_ON(mt, mtree_store_range(mt, i * 4, i * 4 + 1,
+						xa_mk_value(i), GFP_KERNEL));
+	mtree_set_mark(mt, 400, MT_MARK_2);
+	mtree_set_mark(mt, 4000, MT_MARK_2);
+	mtree_set_mark(mt, 7600, MT_MARK_2);
+	MT_BUG_ON(mt, mt_height(mt) < 2);
+
+	mas_lock(&mas);
+	pmarks = leaf_parent_marks(&mas, 4000, &pslot);
+	MT_BUG_ON(mt, !(pmarks[pslot] & BIT(MT_MARK_2)));
+	pmarks[pslot] &= ~BIT(MT_MARK_2);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_find_marked(&mas, ULONG_MAX, MT_MARK_2) != xa_mk_value(100));
+	MT_BUG_ON(mt, mas_find_marked(&mas, ULONG_MAX, MT_MARK_2) != xa_mk_value(1900));
+	MT_BUG_ON(mt, mas_find_marked(&mas, ULONG_MAX, MT_MARK_2) != NULL);
+	mas_set(&mas, ULONG_MAX);
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 0, MT_MARK_2) != xa_mk_value(1900));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 0, MT_MARK_2) != xa_mk_value(100));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 0, MT_MARK_2) != NULL);
+	pmarks[pslot] |= BIT(MT_MARK_2);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_find_marked(&mas, ULONG_MAX, MT_MARK_2) != xa_mk_value(100));
+	MT_BUG_ON(mt, mas_find_marked(&mas, ULONG_MAX, MT_MARK_2) != xa_mk_value(1000));
+
+	pmarks = leaf_parent_marks(&mas, 2000, &pslot);
+	MT_BUG_ON(mt, !!(pmarks[pslot] & BIT(MT_MARK_2)));
+	pmarks[pslot] |= BIT(MT_MARK_2);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_find_marked(&mas, ULONG_MAX, MT_MARK_2) != xa_mk_value(100));
+	MT_BUG_ON(mt, mas_find_marked(&mas, ULONG_MAX, MT_MARK_2) != xa_mk_value(1000));
+	mas_set(&mas, ULONG_MAX);
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 0, MT_MARK_2) != xa_mk_value(1900));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 0, MT_MARK_2) != xa_mk_value(1000));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 0, MT_MARK_2) != xa_mk_value(100));
+	pmarks[pslot] &= ~BIT(MT_MARK_2);
+	mas_unlock(&mas);
+	mt_validate(mt);
+
+	check_marks_rcu();
+}
+
 static noinline void __init
 check_underflow_overflow_single_index(struct maple_tree *mt)
 {
@@ -36764,6 +36942,10 @@ void farmer_tests(void)
 
 	mt_init_flags(&tree, 0);
 	check_mtree_dup(&tree);
+	mtree_destroy(&tree);
+
+	mt_init_flags(&tree, MT_FLAGS_MARKS);
+	check_marks_prune(&tree);
 	mtree_destroy(&tree);
 
 	if (!MAPLE_32BIT) {
