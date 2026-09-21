@@ -533,12 +533,12 @@ impl<'tree, T: ForeignOwnable> MaState<'tree, T> {
         Self {
             state: bindings::ma_state {
                 tree: mt.tree.get(),
-                index: first,
-                last: end,
+                index: first as u64,
+                last: end as u64,
                 node: ptr::null_mut(),
                 status: bindings::maple_status_ma_start,
                 min: 0,
-                max: usize::MAX,
+                max: u64::MAX,
                 alloc: ptr::null_mut(),
                 mas_flags: 0,
                 store_type: bindings::store_type_wr_invalid,
