@@ -5787,7 +5787,7 @@ static bool mas_find_rev_setup(struct ma_state *mas, unsigned long min,
 static void *mas_next_marked(struct ma_state *mas, unsigned long index,
 			     unsigned long max, mt_mark_t mark)
 {
-	u64 *pivots, min, pivot;
+	u64 min, pivot;
 	struct maple_node *node;
 	void __rcu **slots;
 	unsigned char offset, end;
@@ -5798,10 +5798,9 @@ static void *mas_next_marked(struct ma_state *mas, unsigned long index,
 retry:
 	node = mas_mn(mas);
 	type = mte_node_type(mas->node);
-	pivots = ma_pivots(node, type);
 	marks = ma_marks(node, type);
 	slots = ma_slots(node, type);
-	end = ma_data_end64(node, type, pivots, mas->max);
+	end = ma_data_end(node, type, mas->max);
 	if (unlikely(ma_dead_node(node)))
 		goto dead;
 
@@ -5901,7 +5900,7 @@ dead:
 static void *mas_prev_marked(struct ma_state *mas, unsigned long last,
 			     unsigned long min, mt_mark_t mark)
 {
-	u64 *pivots, low, pivot;
+	u64 low, pivot;
 	struct maple_node *node;
 	void __rcu **slots;
 	unsigned char offset, end;
@@ -5912,10 +5911,9 @@ static void *mas_prev_marked(struct ma_state *mas, unsigned long last,
 retry:
 	node = mas_mn(mas);
 	type = mte_node_type(mas->node);
-	pivots = ma_pivots(node, type);
 	marks = ma_marks(node, type);
 	slots = ma_slots(node, type);
-	end = ma_data_end64(node, type, pivots, mas->max);
+	end = ma_data_end(node, type, mas->max);
 	if (unlikely(ma_dead_node(node)))
 		goto dead;
 
