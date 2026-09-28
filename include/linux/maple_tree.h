@@ -782,6 +782,12 @@ static inline bool mas_nomem(struct ma_state *mas, gfp_t gfp)
 	return __mas_nomem(mas, gfp);
 }
 
+/* The largest index the tree can hold; width-dependent once 32-bit nodes land. */
+static __always_inline u64 mas_tree_max(const struct ma_state *mas)
+{
+	return ULONG_MAX;
+}
+
 /**
  * mas_reset() - Reset a Maple Tree operation state.
  * @mas: Maple Tree operation state.
