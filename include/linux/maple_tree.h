@@ -27,6 +27,8 @@
 #if defined(CONFIG_64BIT) || defined(BUILD_VDSO32_64)
 /* 64bit sizes */
 #define MAPLE_NODE_SLOTS	31	/* 256 bytes including ->parent */
+#define MAPLE_DENSE_SLOTS	31	/* 256 bytes without metadata */
+#define MAPLE_MDENSE_SLOTS	27	/* 251 bytes with marks, no metadata */
 #define MAPLE_RANGE64_SLOTS	16	/* 256 bytes */
 #define MAPLE_ARANGE64_SLOTS	10	/* 240 bytes */
 #define MAPLE_MRANGE64_SLOTS	15
@@ -37,6 +39,8 @@
 #else
 /* 32bit sizes */
 #define MAPLE_NODE_SLOTS	63	/* 256 bytes including ->parent */
+#define MAPLE_DENSE_SLOTS	63	/* 256 bytes without metadata */
+#define MAPLE_MDENSE_SLOTS	50	/* 254 bytes with marks, no metadata */
 #define MAPLE_RANGE64_SLOTS	21	/* 256 bytes, 64-bit pivots */
 #define MAPLE_ARANGE64_SLOTS	12	/* 248 bytes, 64-bit pivots */
 #define MAPLE_MRANGE64_SLOTS	19	/* 248 bytes, 64-bit pivots */
@@ -195,6 +199,22 @@ struct maple_mrange_32 {
 	uint8_t mark[MAPLE_MRANGE32_SLOTS];
 };
 
+/*
+ * Dense leaves have no pivots or metadata: slot i holds index min + i (a
+ * single entry or part of a NULL run).
+ */
+struct maple_dense {
+	struct maple_pnode *parent;
+	void __rcu *slot[MAPLE_DENSE_SLOTS];
+};
+
+/* A dense leaf with a mark per slot.  See maple_dense. */
+struct maple_mdense {
+	struct maple_pnode *parent;
+	void __rcu *slot[MAPLE_MDENSE_SLOTS];
+	uint8_t mark[MAPLE_MDENSE_SLOTS];
+};
+
 struct maple_topiary {
 	struct maple_pnode *parent;
 	struct maple_enode *next; /* Overlaps the pivot */
@@ -207,6 +227,7 @@ enum maple_type {
 	maple_leaf_64,
 	maple_leaf_32,
 	maple_dense,
+	maple_mdense,
 	maple_range_64,
 	maple_range_32,
 	maple_arange_64,
@@ -412,12 +433,18 @@ struct maple_tree {
  * we don't know what bits are unused on any given architecture.
  *
  * Nodes are 256 bytes in size and are also aligned to 256 bytes, giving us 8
- * low bits for our own purposes.  Nodes are currently of 4 types:
+ * low bits for our own purposes.  Nodes are currently of 5 types:
  * 1. Single pointer (Range is 0-0)
  * 2. Non-leaf Allocation Range nodes
  * 3. Non-leaf Range nodes
- * 4. Leaf Range nodes All nodes consist of a number of node slots,
- *    pivots, and a parent pointer.
+ * 4. Leaf Range nodes
+ * 5. Dense leaf nodes, which hold one index per slot and have no pivots
+ *
+ * The range and leaf range nodes come in a marks variant, which has a byte of
+ * marks per slot, and in a 32-bit pivot variant for trees within U32_MAX.  All
+ * nodes consist of a number of node slots, pivots, and a parent pointer.
+ *
+ * maple_copy is never in the tree, it's an internal type for writes.
  */
 
 struct maple_node {
@@ -441,6 +468,8 @@ struct maple_node {
 		struct maple_range_32 mr32;
 		struct maple_arange_32 ma32;
 		struct maple_mrange_32 mm32;
+		struct maple_dense dense;
+		struct maple_mdense mdense;
 		struct maple_copy cp;
 	};
 };
