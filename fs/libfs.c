@@ -294,7 +294,8 @@ void simple_offset_init(struct offset_ctx *octx, struct inode *dir)
  */
 int simple_offset_add(struct offset_ctx *octx, struct dentry *dentry)
 {
-	unsigned long offset;
+	u64 next = octx->next_offset;
+	u64 offset;
 	int ret;
 
 	MA_STATE(mas, &octx->mt, 0, 0);
@@ -303,7 +304,8 @@ int simple_offset_add(struct offset_ctx *octx, struct dentry *dentry)
 		return -EBUSY;
 
 	ret = mas_alloc_cyclic(&mas, &offset, dentry, DIR_OFFSET_MIN,
-			       DIR_OFFSET_MAX, &octx->next_offset, GFP_KERNEL);
+			       DIR_OFFSET_MAX, &next, GFP_KERNEL);
+	octx->next_offset = next;
 	if (unlikely(ret < 0))
 		return ret == -EBUSY ? -ENOSPC : ret;
 

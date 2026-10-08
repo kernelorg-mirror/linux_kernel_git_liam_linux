@@ -1471,9 +1471,9 @@ static noinline void __init check_root_expand(struct maple_tree *mt)
 	MT_BUG_ON(mt, mas.index != 0);
 	MT_BUG_ON(mt, ptr != NULL);
 	MT_BUG_ON(mt, mas.index != 0);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 
-	ptr = &check_prev_entry;
+	ptr = &mas;
 	mas_set(&mas, 1);
 	mas_store_gfp(&mas, ptr, GFP_KERNEL);
 
@@ -1483,7 +1483,7 @@ static noinline void __init check_root_expand(struct maple_tree *mt)
 
 	mas_set(&mas, 1);
 	ptr = mas_walk(&mas);
-	MT_BUG_ON(mt, ptr != &check_prev_entry);
+	MT_BUG_ON(mt, ptr != &mas);
 
 	mas_set(&mas, 2);
 	ptr = mas_walk(&mas);
@@ -1495,18 +1495,18 @@ static noinline void __init check_root_expand(struct maple_tree *mt)
 	mas_lock(&mas);
 
 	mas_set(&mas, 0);
-	ptr = &check_prev_entry;
+	ptr = &mas;
 	mas_store_gfp(&mas, ptr, GFP_KERNEL);
 
 	mas_set(&mas, 5);
 	ptr = mas_walk(&mas);
 	MT_BUG_ON(mt, ptr != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 
 	mas_set_range(&mas, 0, 100);
 	ptr = mas_walk(&mas);
-	MT_BUG_ON(mt, ptr != &check_prev_entry);
+	MT_BUG_ON(mt, ptr != &mas);
 	MT_BUG_ON(mt, mas.last != 0);
 	mas_unlock(&mas);
 	mtree_destroy(mt);
@@ -1515,16 +1515,16 @@ static noinline void __init check_root_expand(struct maple_tree *mt)
 	mas_lock(&mas);
 
 	mas_set(&mas, 0);
-	ptr = (void *)((unsigned long) check_prev_entry | 1UL);
+	ptr = (void *)((unsigned long)&mas | 1UL);
 	mas_store_gfp(&mas, ptr, GFP_KERNEL);
 	ptr = mas_next(&mas, ULONG_MAX);
 	MT_BUG_ON(mt, ptr != NULL);
-	MT_BUG_ON(mt, (mas.index != 1) || (mas.last != mas_tree_max(&mas)));
+	MT_BUG_ON(mt, (mas.index != 1) || (mas.last != ULONG_MAX));
 
 	mas_set(&mas, 1);
 	ptr = mas_prev(&mas, 0);
 	MT_BUG_ON(mt, (mas.index != 0) || (mas.last != 0));
-	MT_BUG_ON(mt, ptr != (void *)((unsigned long) check_prev_entry | 1UL));
+	MT_BUG_ON(mt, ptr != (void *)((unsigned long)&mas | 1UL));
 
 	mas_unlock(&mas);
 
@@ -1533,7 +1533,7 @@ static noinline void __init check_root_expand(struct maple_tree *mt)
 	mt_init_flags(mt, 0);
 	mas_lock(&mas);
 	mas_set(&mas, 0);
-	ptr = (void *)((unsigned long) check_prev_entry | 2UL);
+	ptr = (void *)((unsigned long)&mas | 2UL);
 	mas_store_gfp(&mas, ptr, GFP_KERNEL);
 	ptr = mas_next(&mas, ULONG_MAX);
 	MT_BUG_ON(mt, ptr != NULL);
@@ -1542,7 +1542,7 @@ static noinline void __init check_root_expand(struct maple_tree *mt)
 	mas_set(&mas, 1);
 	ptr = mas_prev(&mas, 0);
 	MT_BUG_ON(mt, (mas.index != 0) || (mas.last != 0));
-	MT_BUG_ON(mt, ptr != (void *)((unsigned long) check_prev_entry | 2UL));
+	MT_BUG_ON(mt, ptr != (void *)((unsigned long)&mas | 2UL));
 
 	mas_unlock(&mas);
 }
@@ -3263,7 +3263,7 @@ static noinline void __init check_state_handling(struct maple_tree *mt)
 	mas_set(&mas, 0);
 	entry = mas_next(&mas, ULONG_MAX);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
@@ -3271,7 +3271,7 @@ static noinline void __init check_state_handling(struct maple_tree *mt)
 	mas_set(&mas, 10);
 	entry = mas_next(&mas, ULONG_MAX);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
@@ -3287,14 +3287,14 @@ static noinline void __init check_state_handling(struct maple_tree *mt)
 	entry = mas_find(&mas, ULONG_MAX);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
 	/* find: none -> none */
 	entry = mas_find(&mas, ULONG_MAX);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
 	/* find: start -> none */
@@ -3302,7 +3302,7 @@ static noinline void __init check_state_handling(struct maple_tree *mt)
 	entry = mas_find(&mas, ULONG_MAX);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
 	/* find_rev: none -> root */
@@ -3347,7 +3347,7 @@ static noinline void __init check_state_handling(struct maple_tree *mt)
 	entry = mas_walk(&mas);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
 	/* walk: pause -> none*/
@@ -3356,7 +3356,7 @@ static noinline void __init check_state_handling(struct maple_tree *mt)
 	entry = mas_walk(&mas);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
 	/* walk: none -> none */
@@ -3364,14 +3364,14 @@ static noinline void __init check_state_handling(struct maple_tree *mt)
 	entry = mas_walk(&mas);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
 	/* walk: none -> none */
 	entry = mas_walk(&mas);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
 	/* walk: start -> root */
@@ -3411,7 +3411,7 @@ static noinline void __init check_state_handling(struct maple_tree *mt)
 	entry = mas_walk(&mas);
 	MT_BUG_ON(mt, entry != NULL);
 	MT_BUG_ON(mt, mas.index != 1);
-	MT_BUG_ON(mt, mas.last != mas_tree_max(&mas));
+	MT_BUG_ON(mt, mas.last != ULONG_MAX);
 	MT_BUG_ON(mt, mas.status != ma_none);
 
 	/* walk: none -> root */
@@ -3798,17 +3798,19 @@ static noinline void __init alloc_cyclic_testing(struct maple_tree *mt)
 {
 	unsigned long location;
 	unsigned long next;
+	u64 location64, next64;
 	int ret = 0;
 	MA_STATE(mas, mt, 0, 0);
 
-	next = 0;
+	next64 = 0;
 	mtree_lock(mt);
 	for (int i = 0; i < 100; i++) {
-		mas_alloc_cyclic(&mas, &location, mt, 2, ULONG_MAX, &next, GFP_KERNEL);
-		MAS_BUG_ON(&mas, i != location - 2);
-		MAS_BUG_ON(&mas, mas.index != location);
-		MAS_BUG_ON(&mas, mas.last != location);
-		MAS_BUG_ON(&mas, i != next - 3);
+		mas_alloc_cyclic(&mas, &location64, mt, 2, ULONG_MAX, &next64,
+				 GFP_KERNEL);
+		MAS_BUG_ON(&mas, i != location64 - 2);
+		MAS_BUG_ON(&mas, mas.index != location64);
+		MAS_BUG_ON(&mas, mas.last != location64);
+		MAS_BUG_ON(&mas, i != next64 - 3);
 	}
 
 	mtree_unlock(mt);
@@ -4025,26 +4027,22 @@ static noinline void __init check_restart_no_node(struct maple_tree *mt)
 	mt_set_non_kernel(0);
 }
 
-/*
- * A reverse gap search over the whole space must reach a gap under the root's
- * first slot, where the window is every index: one more than a long holds.
- */
+/* Reverse gap search over [0, U64_MAX] reaching below root slot 0. */
 static noinline void __init check_rev_gap_first(struct maple_tree *mt)
 {
-	unsigned long top = ULONG_MAX - 4096, i;
-	unsigned long size = 1UL << (BITS_PER_LONG - 4);
+	u64 top = U64_MAX - 4096, size = 1ULL << 60, i;
 	MA_STATE(mas, mt, 0, 0);
 
 	for (i = 0; i < 2000; i++)
-		MT_BUG_ON(mt, mtree_store(mt, top + i * 2, xa_mk_value(i),
-					  GFP_KERNEL));
+		MT_BUG_ON(mt, mtree_store_u64(mt, top + i * 2, xa_mk_value(i),
+					      GFP_KERNEL));
 
 	mtree_lock(mt);
-	MT_BUG_ON(mt, mas_empty_area_rev(&mas, 0, ULONG_MAX, size));
+	MT_BUG_ON(mt, mas_empty_area_rev(&mas, 0, U64_MAX, size));
 	MT_BUG_ON(mt, mas.last != top - 1);
 	MT_BUG_ON(mt, mas.index != top - size);
 	mas_reset(&mas);
-	MT_BUG_ON(mt, mas_empty_area(&mas, 0, ULONG_MAX, size));
+	MT_BUG_ON(mt, mas_empty_area(&mas, 0, U64_MAX, size));
 	MT_BUG_ON(mt, mas.index != 0);
 	mtree_unlock(mt);
 }
@@ -4053,7 +4051,7 @@ static noinline void __init check_empty_area_rev_resume(struct maple_tree *mt,
 							unsigned int flags)
 {
 	MA_STATE(mas, mt, 0, 0);
-	unsigned long loc, next;
+	u64 loc, next;
 	int i;
 
 	mt_init_flags(mt, flags);
@@ -4137,19 +4135,20 @@ static noinline void __init check_empty_area_rev_resume(struct maple_tree *mt,
 	mtree_destroy(mt);
 
 	mt_init_flags(mt, flags);
-	MT_BUG_ON(mt, mtree_store_range(mt, 2, 10, xa_mk_value(1), GFP_KERNEL));
-	MT_BUG_ON(mt, mtree_store_range(mt, 20, ULONG_MAX - 2, xa_mk_value(2),
-					GFP_KERNEL));
-	MT_BUG_ON(mt, mtree_store_range(mt, ULONG_MAX - 1, ULONG_MAX - 1,
-					xa_mk_value(3), GFP_KERNEL));
-	next = ULONG_MAX - 1;
+	MT_BUG_ON(mt, mtree_store_range_u64(mt, 2, 10, xa_mk_value(1),
+					    GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range_u64(mt, 20, U64_MAX - 2,
+					    xa_mk_value(2), GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range_u64(mt, U64_MAX - 1, U64_MAX - 1,
+					    xa_mk_value(3), GFP_KERNEL));
+	next = U64_MAX - 1;
 	mas_reset(&mas);
 	mtree_lock(mt);
 	MT_BUG_ON(mt, mas_alloc_cyclic(&mas, &loc, xa_mk_value(4), 0,
-				       ULONG_MAX, &next, GFP_KERNEL) != 0);
-	MT_BUG_ON(mt, loc != ULONG_MAX || next != 0);
+				       U64_MAX, &next, GFP_KERNEL) != 0);
+	MT_BUG_ON(mt, loc != U64_MAX || next != 0);
 	MT_BUG_ON(mt, mas_alloc_cyclic(&mas, &loc, xa_mk_value(5), 0,
-				       ULONG_MAX, &next, GFP_KERNEL) != 1);
+				       U64_MAX, &next, GFP_KERNEL) != 1);
 	MT_BUG_ON(mt, loc != 0 || next != 1);
 	mtree_unlock(mt);
 	mt_validate(mt);
@@ -4161,18 +4160,18 @@ static noinline void __init check_empty_area_rev_resume(struct maple_tree *mt,
 						100 + i * 10 + 4,
 						xa_mk_value(i + 1),
 						GFP_KERNEL));
-	MT_BUG_ON(mt, mtree_store_range(mt, 1000, ULONG_MAX - 2,
-					xa_mk_value(900), GFP_KERNEL));
-	MT_BUG_ON(mt, mtree_store_range(mt, ULONG_MAX - 1, ULONG_MAX - 1,
-					xa_mk_value(901), GFP_KERNEL));
-	next = ULONG_MAX - 1;
+	MT_BUG_ON(mt, mtree_store_range_u64(mt, 1000, U64_MAX - 2,
+					    xa_mk_value(900), GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range_u64(mt, U64_MAX - 1, U64_MAX - 1,
+					    xa_mk_value(901), GFP_KERNEL));
+	next = U64_MAX - 1;
 	mas_reset(&mas);
 	mtree_lock(mt);
 	MT_BUG_ON(mt, mas_alloc_cyclic(&mas, &loc, xa_mk_value(902), 0,
-				       ULONG_MAX, &next, GFP_KERNEL) != 0);
-	MT_BUG_ON(mt, loc != ULONG_MAX || next != 0);
+				       U64_MAX, &next, GFP_KERNEL) != 0);
+	MT_BUG_ON(mt, loc != U64_MAX || next != 0);
 	MT_BUG_ON(mt, mas_alloc_cyclic(&mas, &loc, xa_mk_value(903), 0,
-				       ULONG_MAX, &next, GFP_KERNEL) != 1);
+				       U64_MAX, &next, GFP_KERNEL) != 1);
 	MT_BUG_ON(mt, loc != 0 || next != 1);
 	mtree_unlock(mt);
 	mt_validate(mt);
@@ -4430,7 +4429,8 @@ static noinline void __init check_rev_root_empty(struct maple_tree *mt)
 
 static noinline void __init check_empty_area_resume(struct maple_tree *mt)
 {
-	unsigned long i, loc, next = 0;
+	unsigned long i;
+	u64 loc, next = 0;
 	MA_STATE(mas, mt, 0, 0);
 
 	for (i = 0; i < 1000; i++)

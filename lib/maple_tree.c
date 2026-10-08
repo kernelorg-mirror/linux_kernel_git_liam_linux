@@ -6672,12 +6672,11 @@ exists:
  * allocation succeeded after wrapping, or -EBUSY if there are no
  * free entries.
  */
-int mas_alloc_cyclic(struct ma_state *mas, unsigned long *startp,
-		void *entry, unsigned long range_lo, unsigned long range_hi,
-		unsigned long *next, gfp_t gfp)
+int mas_alloc_cyclic(struct ma_state *mas, u64 *startp, void *entry,
+		u64 range_lo, u64 range_hi, u64 *next, gfp_t gfp)
 {
 	int ret;
-	unsigned long min;
+	u64 min;
 
 	min = range_lo;
 	do {
@@ -6727,6 +6726,19 @@ retry:
 static inline bool mas_ceiling_overflow(struct ma_state *mas);
 
 /*
+ * mas_none_last() - Return ULONG_MAX on 32-bit unless @limit exceeds it,
+ * preventing inverted ranges for u64 callers.
+ */
+static inline u64 mas_none_last(u64 limit)
+{
+#ifndef CONFIG_64BIT
+	if (limit > ULONG_MAX)
+		return U64_MAX;
+#endif
+	return ULONG_MAX;
+}
+
+/*
  * mas_next_no_node() - Finish a next walk that restarted into a tree without
  * nodes.
  * @mas: The inactive maple state (ma_none or ma_root)
@@ -6741,12 +6753,12 @@ static inline void *mas_next_no_node(struct ma_state *mas)
 	if (mas_ceiling_overflow(mas))
 		return NULL;
 
+	mas->last = mas_none_last(mas->index);
 	if (mas_is_ptr(mas))
 		mas->index = 1;
 	else
 		mas->index = 0;
 
-	mas->last = ULONG_MAX;
 	mas->status = ma_none;
 	return NULL;
 }
@@ -6771,7 +6783,7 @@ static inline void *mas_prev_no_node(struct ma_state *mas, u64 index, u64 min)
 
 	mas->index = 0;
 	if (mas_is_none(mas)) {
-		mas->last = ULONG_MAX;
+		mas->last = mas_none_last(index);
 		return NULL;
 	}
 
@@ -6782,7 +6794,7 @@ static inline void *mas_prev_no_node(struct ma_state *mas, u64 index, u64 min)
 	entry = mas_root(mas);
 	if (!entry) {
 		mas->status = ma_none;
-		mas->last = ULONG_MAX;
+		mas->last = mas_none_last(index);
 	}
 
 	return entry;
@@ -7231,7 +7243,7 @@ dead:
  * mas_rev_anode_descend() - Descend to the highest gap >= @size in window.
  * Return: true with @mas->offset at the leaf gap, false (-EBUSY on exhaustion).
  */
-static bool mas_rev_anode_descend(struct ma_state *mas, unsigned long size)
+static bool mas_rev_anode_descend(struct ma_state *mas, u64 size)
 {
 	struct maple_node *node;
 	enum maple_type type;
@@ -7356,7 +7368,7 @@ no_space:
  * mas_anode_descend() - Descend to lowest gap >= @size in window; on false,
  * @mas->offset sits past the node end for mas_skip_node() (-EBUSY past window).
  */
-static inline bool mas_anode_descend(struct ma_state *mas, unsigned long size)
+static inline bool mas_anode_descend(struct ma_state *mas, u64 size)
 {
 	u64 pivot, min, gap;
 	unsigned char offset, data_end, node_pivots;
@@ -7468,16 +7480,16 @@ retry:
 		goto retry;
 	} else if (mas_is_none(mas)) {
 		/* The empty tree, or the gap above a tree of 32b's ceiling. */
+		mas->last = mas_none_last(mas->index);
 		mas->index = mas->min;
-		mas->last = U64_MAX;
 	} else if (mas_is_ptr(mas)) {
 		if (!mas->index) {
 			mas->last = 0;
 			return entry;
 		}
 
+		mas->last = mas_none_last(mas->index);
 		mas->index = 1;
-		mas->last = mas_tree_max(mas);
 		mas->status = ma_none;
 		return NULL;
 	}
@@ -7585,10 +7597,9 @@ void mas_clear_mark(struct ma_state *mas, mt_mark_t mark)
 }
 EXPORT_SYMBOL_GPL(mas_clear_mark);
 
-static __always_inline bool mas_find_setup(struct ma_state *mas,
-					   unsigned long max, void **entry);
-static bool mas_find_rev_setup(struct ma_state *mas, unsigned long min,
-			       void **entry);
+static __always_inline bool mas_find_setup(struct ma_state *mas, u64 max,
+					   void **entry);
+static bool mas_find_rev_setup(struct ma_state *mas, u64 min, void **entry);
 
 /*
  * mas_next_marked() - Find the next entry with @mark from @mas->index.
@@ -7606,8 +7617,8 @@ static bool mas_find_rev_setup(struct ma_state *mas, unsigned long min,
  * The status is ma_overflow when nothing marked is left up to @max.
  * Return: The entry or %NULL.
  */
-static void *mas_next_marked(struct ma_state *mas, unsigned long index,
-			     unsigned long max, mt_mark_t mark)
+static void *mas_next_marked(struct ma_state *mas, u64 index, u64 max,
+			     mt_mark_t mark)
 {
 	const u64 limit = max;
 	u64 min, pivot;
@@ -7727,8 +7738,8 @@ dead:
  * mas_prev_marked() - Find the previous entry with @mark down to @min.
  * Mirror of mas_next_marked(); sets ma_underflow if none found.
  */
-static void *mas_prev_marked(struct ma_state *mas, unsigned long last,
-			     unsigned long min, mt_mark_t mark)
+static void *mas_prev_marked(struct ma_state *mas, u64 last, u64 min,
+			     mt_mark_t mark)
 {
 	u64 low, pivot;
 	struct maple_node *node;
@@ -7869,7 +7880,7 @@ dead:
  *
  * Return: The entry or %NULL.
  */
-void *mas_find_marked(struct ma_state *mas, unsigned long max, mt_mark_t mark)
+void *mas_find_marked(struct ma_state *mas, u64 max, mt_mark_t mark)
 {
 	void *entry = NULL;
 
@@ -7887,11 +7898,18 @@ void *mas_find_marked(struct ma_state *mas, unsigned long max, mt_mark_t mark)
 		if (unlikely(mas->index > max))
 			return NULL;
 		mas_start(mas);
-		if (likely(mas_is_active(mas)))
+		if (likely(mas_is_active(mas))) {
+			if (unlikely(mas_above_ceiling(mas, mas->index))) {
+				mas->status = ma_overflow;
+				mas->index = mas->max + 1;
+				mas->last = U64_MAX;
+				return NULL;
+			}
 			return mas_next_marked(mas, mas->index, max, mark);
+		}
 		if (mas_is_none(mas)) {
+			mas->last = mas_none_last(mas->index);
 			mas->index = mas->min;
-			mas->last = ULONG_MAX;
 		}
 		return NULL;
 	}
@@ -7933,8 +7951,7 @@ EXPORT_SYMBOL_GPL(mas_find_marked);
  *
  * Return: The entry or %NULL.
  */
-void *mas_find_marked_rev(struct ma_state *mas, unsigned long min,
-			  mt_mark_t mark)
+void *mas_find_marked_rev(struct ma_state *mas, u64 min, mt_mark_t mark)
 {
 	void *entry = NULL;
 
@@ -7954,11 +7971,17 @@ void *mas_find_marked_rev(struct ma_state *mas, unsigned long min,
 		if (unlikely(mas->index < min))
 			return NULL;
 		mas_start(mas);
-		if (likely(mas_is_active(mas)))
-			return mas_prev_marked(mas, mas->index, min, mark);
+		if (likely(mas_is_active(mas))) {
+			if (unlikely(mas_above_ceiling(mas, min))) {
+				mas->status = ma_underflow;
+				return NULL;
+			}
+			return mas_prev_marked(mas, min(mas->index, mas->max),
+					       min, mark);
+		}
 		if (mas_is_none(mas)) {
+			mas->last = mas_none_last(mas->index);
 			mas->index = mas->min;
-			mas->last = ULONG_MAX;
 		}
 		return NULL;
 	}
@@ -8016,7 +8039,7 @@ static inline bool mas_rewind_node(struct ma_state *mas)
  * @mas: The maple state
  * @size: The size of the gap required
  */
-static inline void mas_rev_awalk(struct ma_state *mas, unsigned long size)
+static inline void mas_rev_awalk(struct ma_state *mas, u64 size)
 {
 	do {
 		if (mas_rev_anode_descend(mas, size))
@@ -8055,7 +8078,7 @@ static inline bool mas_skip_node(struct ma_state *mas)
  *
  * Search between @mas->index and @mas->last for a gap of @size.
  */
-static inline void mas_awalk(struct ma_state *mas, unsigned long size)
+static inline void mas_awalk(struct ma_state *mas, u64 size)
 {
 	do {
 		if (mas_anode_descend(mas, size))
@@ -8074,8 +8097,8 @@ static inline void mas_awalk(struct ma_state *mas, unsigned long size)
  * @size: The size of the gap
  * @fwd: Searching forward or back
  */
-static inline int mas_sparse_area(struct ma_state *mas, unsigned long min,
-				unsigned long max, unsigned long size, bool fwd)
+static inline int mas_sparse_area(struct ma_state *mas, u64 min, u64 max,
+				  u64 size, bool fwd)
 {
 	if (!unlikely(mas_is_none(mas)) && min == 0) {
 		min++;
@@ -8098,8 +8121,42 @@ static inline int mas_sparse_area(struct ma_state *mas, unsigned long min,
 	return 0;
 }
 
-static inline int mas_empty_area_check(struct ma_state *mas, unsigned long min,
-				       unsigned long max, unsigned long size)
+/*
+ * mas_empty_area_above() - Allocate a gap above the 32-bit ceiling, joining a
+ * trailing NULL in the tree if present.  Resets @mas to ma_start.
+ */
+static int mas_empty_area_above(struct ma_state *mas, u64 min, u64 max,
+				u64 size, bool fwd)
+{
+	u64 lo = mas_tree_max(mas);
+
+	mas_set(mas, lo);
+	if (mas_walk(mas))
+		lo++;
+	else
+		lo = mas->index;
+
+	if (lo < min)
+		lo = min;
+
+	if (max < lo || max - lo < size - 1) {
+		mas_set_err(mas, -EBUSY);
+		return -EBUSY;
+	}
+
+	if (fwd) {
+		mas->index = lo;
+		mas->last = lo + size - 1;
+	} else {
+		mas->last = max;
+		mas->index = max - size + 1;
+	}
+	mas_reset(mas);
+	return 0;
+}
+
+static inline int mas_empty_area_check(struct ma_state *mas, u64 min, u64 max,
+				       u64 size)
 {
 	if (min > max)
 		return -EINVAL;
@@ -8121,12 +8178,12 @@ static inline int mas_empty_area_check(struct ma_state *mas, unsigned long min,
  * @max: The highest value of the range
  * @size: The size needed
  */
-int mas_empty_area(struct ma_state *mas, unsigned long min,
-		unsigned long max, unsigned long size)
+int mas_empty_area(struct ma_state *mas, u64 min, u64 max, u64 size)
 {
 	unsigned char offset;
 	enum maple_type mt;
 	struct maple_node *node;
+	u64 ceiling;
 	int ret;
 
 	ret = mas_empty_area_check(mas, min, max, size);
@@ -8148,17 +8205,22 @@ int mas_empty_area(struct ma_state *mas, unsigned long min,
 	if (mas_is_none(mas) || mas_is_ptr(mas))
 		return mas_sparse_area(mas, min, max, size, true);
 
-	/* A born-32 tree has no gaps above its ceiling. */
-	if (max > mas_tree_max(mas))
-		max = mas_tree_max(mas);
+	/* The tree holds the gaps up to its ceiling, the rest is free. */
+	ceiling = mas_tree_max(mas);
+	if (min > ceiling)
+		return mas_empty_area_above(mas, min, max, size, true);
 
 	/* The start of the window can only be within these values */
 	mas->index = min;
-	mas->last = max;
+	mas->last = max > ceiling ? ceiling : max;
 	mas_awalk(mas, size);
 
-	if (unlikely(mas_is_err(mas)))
+	if (unlikely(mas_is_err(mas))) {
+		if (max > ceiling)
+			return mas_empty_area_above(mas, min, max, size, true);
+
 		return xa_err(mas->node);
+	}
 
 	offset = mas->offset;
 	node = mas_mn(mas);
@@ -8180,17 +8242,17 @@ EXPORT_SYMBOL_GPL(mas_empty_area);
  * @max: The highest value of the range
  * @size: The size needed
  */
-int mas_empty_area_rev(struct ma_state *mas, unsigned long min,
-		unsigned long max, unsigned long size)
+int mas_empty_area_rev(struct ma_state *mas, u64 min, u64 max, u64 size)
 {
 	bool fresh;
+	u64 ceiling, target;
 	int ret;
 
 	ret = mas_empty_area_check(mas, min, max, size);
 	if (ret)
 		return ret;
 
-	fresh = !mas_is_active(mas) || max > mas->max;
+	fresh = !mas_is_active(mas);
 	if (fresh) {
 		mas_reset(mas);
 		mas_start_wr(mas);
@@ -8199,13 +8261,34 @@ int mas_empty_area_rev(struct ma_state *mas, unsigned long min,
 	if (unlikely(mas_is_none(mas) || mas_is_ptr(mas)))
 		return mas_sparse_area(mas, min, max, size, false);
 
-	if (fresh || max > mas->last ||
+	/* The highest gap is the free space above the ceiling, if any. */
+	ceiling = mas_tree_max(mas);
+	target = min_t(u64, max, ceiling);
+	if (!fresh && target > mas->max) {
+		mas_reset(mas);
+		mas_start_wr(mas);
+		fresh = true;
+	}
+
+	if (fresh || target > mas->last ||
 	    unlikely(ma_is_dense(mte_node_type(mas->node))))
 		mas->offset = mas_data_end(mas);
 
+	if (max > ceiling) {
+		if (!mas_empty_area_above(mas, min, max, size, false))
+			return 0;
+
+		if (min > ceiling)
+			return -EBUSY;
+
+		mas_reset(mas);
+		mas_start_wr(mas);
+		mas->offset = mas_data_end(mas);
+	}
+
 	/* The start of the window can only be within these values. */
 	mas->index = min;
-	mas->last = max;
+	mas->last = target;
 	mas_rev_awalk(mas, size);
 
 	if (mas_is_err(mas))
@@ -8680,26 +8763,18 @@ static inline bool mas_at_end(struct ma_state *mas)
 	return mas->last >= mas_tree_max(mas);
 }
 
-/*
- * mas_ceiling_overflow() - Find and next have nothing in the gap above the
- * ceiling of a tree of 32b: a state there overflows, to ULONG_MAX.  Once the
- * tree is promoted there is no such gap and the end is U64_MAX.
- * @mas: The maple state
- *
- * Return: true if @mas was in that gap.
- */
+/* mas_ceiling_overflow() - Overflow when walking past a born-32 ceiling. */
 static inline bool mas_ceiling_overflow(struct ma_state *mas)
 {
 	if (!mas_is_none(mas) || !mas_above_ceiling(mas, mas->index))
 		return false;
 
 	mas->status = ma_overflow;
-	mas->last = ULONG_MAX;
+	mas->last = U64_MAX;
 	return true;
 }
 
-static bool mas_next_setup(struct ma_state *mas, unsigned long max,
-		void **entry)
+static bool mas_next_setup(struct ma_state *mas, u64 max, void **entry)
 {
 	bool was_none = mas_is_none(mas);
 
@@ -8760,7 +8835,7 @@ static bool mas_next_setup(struct ma_state *mas, unsigned long max,
 			return true;
 		}
 		mas->index = 1;
-		mas->last = mas_tree_max(mas);
+		mas->last = mas_none_last(max);
 		mas->status = ma_none;
 		return true;
 	}
@@ -8784,7 +8859,7 @@ static bool mas_next_setup(struct ma_state *mas, unsigned long max,
  *
  * Return: The next entry or %NULL
  */
-void *mas_next(struct ma_state *mas, unsigned long max)
+void *mas_next(struct ma_state *mas, u64 max)
 {
 	void *entry = NULL;
 
@@ -8810,7 +8885,7 @@ EXPORT_SYMBOL_GPL(mas_next);
  *
  * Return: The next entry or %NULL
  */
-void *mas_next_range(struct ma_state *mas, unsigned long max)
+void *mas_next_range(struct ma_state *mas, u64 max)
 {
 	void *entry = NULL;
 
@@ -8839,6 +8914,12 @@ EXPORT_SYMBOL_GPL(mas_next_range);
  */
 void *mt_next(struct maple_tree *mt, unsigned long index, unsigned long max)
 {
+	return mt_next_u64(mt, index, max);
+}
+EXPORT_SYMBOL_GPL(mt_next);
+
+void *mt_next_u64(struct maple_tree *mt, u64 index, u64 max)
+{
 	void *entry = NULL;
 	MA_STATE(mas, mt, index, index);
 
@@ -8847,7 +8928,7 @@ void *mt_next(struct maple_tree *mt, unsigned long index, unsigned long max)
 	rcu_read_unlock();
 	return entry;
 }
-EXPORT_SYMBOL_GPL(mt_next);
+EXPORT_SYMBOL_GPL(mt_next_u64);
 
 /*
  * mas_prev_above_ceiling() - Step back onto U32_MAX when starting from the gap
@@ -8874,7 +8955,7 @@ static inline bool mas_prev_above_ceiling(struct ma_state *mas, u64 min,
 	return *entry != NULL;
 }
 
-static inline void mas_rev_root_ptr(struct ma_state *mas, unsigned long min,
+static inline void mas_rev_root_ptr(struct ma_state *mas, u64 min,
 				    void **entry)
 {
 	if (min) {
@@ -8890,7 +8971,7 @@ static inline void mas_rev_root_ptr(struct ma_state *mas, unsigned long min,
 		mas->status = ma_underflow;
 }
 
-static bool mas_prev_setup(struct ma_state *mas, unsigned long min, void **entry)
+static bool mas_prev_setup(struct ma_state *mas, u64 min, void **entry)
 {
 	/* Callers must not pass an error state (mas_is_err()). */
 	if (unlikely(mas->status != ma_overflow && mas->index <= min)) {
@@ -8970,7 +9051,7 @@ static bool mas_prev_setup(struct ma_state *mas, unsigned long min, void **entry
  *
  * Return: the previous value or %NULL.
  */
-void *mas_prev(struct ma_state *mas, unsigned long min)
+void *mas_prev(struct ma_state *mas, u64 min)
 {
 	void *entry = NULL;
 
@@ -8996,7 +9077,7 @@ EXPORT_SYMBOL_GPL(mas_prev);
  *
  * Return: the previous value or %NULL.
  */
-void *mas_prev_range(struct ma_state *mas, unsigned long min)
+void *mas_prev_range(struct ma_state *mas, u64 min)
 {
 	void *entry = NULL;
 
@@ -9024,6 +9105,12 @@ EXPORT_SYMBOL_GPL(mas_prev_range);
  */
 void *mt_prev(struct maple_tree *mt, unsigned long index, unsigned long min)
 {
+	return mt_prev_u64(mt, index, min);
+}
+EXPORT_SYMBOL_GPL(mt_prev);
+
+void *mt_prev_u64(struct maple_tree *mt, u64 index, u64 min)
+{
 	void *entry = NULL;
 	MA_STATE(mas, mt, index, index);
 
@@ -9032,7 +9119,7 @@ void *mt_prev(struct maple_tree *mt, unsigned long index, unsigned long min)
 	rcu_read_unlock();
 	return entry;
 }
-EXPORT_SYMBOL_GPL(mt_prev);
+EXPORT_SYMBOL_GPL(mt_prev_u64);
 
 /**
  * mas_pause() - Pause a mas_find/mas_for_each to drop the lock.
@@ -9063,7 +9150,8 @@ EXPORT_SYMBOL_GPL(mas_pause);
  *
  * Returns: True if entry is the answer, false otherwise.
  */
-static __always_inline bool mas_find_setup(struct ma_state *mas, unsigned long max, void **entry)
+static __always_inline bool mas_find_setup(struct ma_state *mas, u64 max,
+					   void **entry)
 {
 	switch (mas->status) {
 	case ma_active:
@@ -9143,12 +9231,12 @@ static __always_inline bool mas_find_setup(struct ma_state *mas, unsigned long m
 ptr_out_of_range:
 	mas->status = ma_none;
 	mas->index = 1;
-	mas->last = mas_tree_max(mas);
+	mas->last = mas_none_last(max);
 	return true;
 }
 
-static noinline void *mas_find_slowpath(struct ma_state *mas,
-					unsigned long max, bool empty)
+static noinline void *mas_find_slowpath(struct ma_state *mas, u64 max,
+					bool empty)
 {
 	void *entry = NULL;
 
@@ -9176,7 +9264,7 @@ static noinline void *mas_find_slowpath(struct ma_state *mas,
  *
  * Return: The entry or %NULL.
  */
-void *mas_find(struct ma_state *mas, unsigned long max)
+void *mas_find(struct ma_state *mas, u64 max)
 {
 	void *entry;
 
@@ -9222,7 +9310,7 @@ EXPORT_SYMBOL_GPL(mas_find);
  *
  * Return: The entry or %NULL.
  */
-void *mas_find_range(struct ma_state *mas, unsigned long max)
+void *mas_find_range(struct ma_state *mas, u64 max)
 {
 	void *entry;
 
@@ -9259,8 +9347,7 @@ EXPORT_SYMBOL_GPL(mas_find_range);
  *
  * Returns: True if entry is the answer, false otherwise.
  */
-static bool mas_find_rev_setup(struct ma_state *mas, unsigned long min,
-		void **entry)
+static bool mas_find_rev_setup(struct ma_state *mas, u64 min, void **entry)
 {
 	switch (mas->status) {
 	case ma_active:
@@ -9364,7 +9451,7 @@ none:
  *
  * Return: The entry or %NULL.
  */
-void *mas_find_rev(struct ma_state *mas, unsigned long min)
+void *mas_find_rev(struct ma_state *mas, u64 min)
 {
 	void *entry = NULL;
 
@@ -9391,7 +9478,7 @@ EXPORT_SYMBOL_GPL(mas_find_rev);
  *
  * Return: The entry or %NULL.
  */
-void *mas_find_range_rev(struct ma_state *mas, unsigned long min)
+void *mas_find_range_rev(struct ma_state *mas, u64 min)
 {
 	void *entry = NULL;
 
@@ -9591,6 +9678,12 @@ EXPORT_SYMBOL(mtree_load);
 
 bool mtree_get_mark(struct maple_tree *mt, unsigned long index, mt_mark_t mark)
 {
+	return mtree_get_mark_u64(mt, index, mark);
+}
+EXPORT_SYMBOL(mtree_get_mark);
+
+bool mtree_get_mark_u64(struct maple_tree *mt, u64 index, mt_mark_t mark)
+{
 	MA_STATE(mas, mt, index, index);
 	bool ret;
 
@@ -9599,9 +9692,15 @@ bool mtree_get_mark(struct maple_tree *mt, unsigned long index, mt_mark_t mark)
 	rcu_read_unlock();
 	return ret;
 }
-EXPORT_SYMBOL(mtree_get_mark);
+EXPORT_SYMBOL(mtree_get_mark_u64);
 
 int mtree_set_mark(struct maple_tree *mt, unsigned long index, mt_mark_t mark)
+{
+	return mtree_set_mark_u64(mt, index, mark);
+}
+EXPORT_SYMBOL(mtree_set_mark);
+
+int mtree_set_mark_u64(struct maple_tree *mt, u64 index, mt_mark_t mark)
 {
 	MA_STATE(mas, mt, index, index);
 
@@ -9613,10 +9712,16 @@ int mtree_set_mark(struct maple_tree *mt, unsigned long index, mt_mark_t mark)
 
 	return 0;
 }
-EXPORT_SYMBOL(mtree_set_mark);
+EXPORT_SYMBOL(mtree_set_mark_u64);
 
 int mtree_clear_mark(struct maple_tree *mt, unsigned long index,
 		     mt_mark_t mark)
+{
+	return mtree_clear_mark_u64(mt, index, mark);
+}
+EXPORT_SYMBOL(mtree_clear_mark);
+
+int mtree_clear_mark_u64(struct maple_tree *mt, u64 index, mt_mark_t mark)
 {
 	MA_STATE(mas, mt, index, index);
 
@@ -9628,7 +9733,7 @@ int mtree_clear_mark(struct maple_tree *mt, unsigned long index,
 
 	return 0;
 }
-EXPORT_SYMBOL(mtree_clear_mark);
+EXPORT_SYMBOL(mtree_clear_mark_u64);
 
 /**
  * mtree_store_range() - Store an entry at a given range.
@@ -9707,6 +9812,20 @@ int mtree_alloc_range(struct maple_tree *mt, unsigned long *startp,
 		void *entry, unsigned long size, unsigned long min,
 		unsigned long max, gfp_t gfp)
 {
+	u64 start;
+	int ret;
+
+	ret = mtree_alloc_range_u64(mt, &start, entry, size, min, max, gfp);
+	if (!ret)
+		*startp = (unsigned long)start;
+
+	return ret;
+}
+EXPORT_SYMBOL(mtree_alloc_range);
+
+int mtree_alloc_range_u64(struct maple_tree *mt, u64 *startp, void *entry,
+		u64 size, u64 min, u64 max, gfp_t gfp)
+{
 	int ret = 0;
 
 	MA_STATE(mas, mt, 0, 0);
@@ -9740,7 +9859,7 @@ unlock:
 	mas_destroy(&mas);
 	return ret;
 }
-EXPORT_SYMBOL(mtree_alloc_range);
+EXPORT_SYMBOL(mtree_alloc_range_u64);
 
 /**
  * mtree_alloc_cyclic() - Find somewhere to store this entry in the tree.
@@ -9778,16 +9897,79 @@ int mtree_alloc_cyclic(struct maple_tree *mt, unsigned long *startp,
 	if (WARN_ON_ONCE(mt_is_reserved(entry)))
 		return -EINVAL;
 	mtree_lock(mt);
-	ret = mas_alloc_cyclic(&mas, startp, entry, range_lo, range_hi,
-			       next, gfp);
+	do {
+		unsigned long lo = max(range_lo, *next);
+
+		ret = mas_empty_area(&mas, lo, range_hi, 1);
+		if (ret < 0 && lo > range_lo) {
+			mas_reset(&mas);
+			ret = mas_empty_area(&mas, range_lo, range_hi, 1);
+			if (ret == 0)
+				ret = 1;
+		}
+		if (ret < 0)
+			goto out;
+
+		mas_insert(&mas, entry);
+	} while (mas_nomem(&mas, gfp));
+
+	if (mas_is_err(&mas)) {
+		ret = xa_err(mas.node);
+		goto out;
+	}
+
+	if ((mt->ma_flags & MT_FLAGS_ALLOC_WRAPPED) && ret == 0) {
+		mt->ma_flags &= ~MT_FLAGS_ALLOC_WRAPPED;
+		ret = 1;
+	}
+	*startp = (unsigned long)mas.index;
+	*next = *startp + 1;
+	if (!*next)
+		mt->ma_flags |= MT_FLAGS_ALLOC_WRAPPED;
+
+out:
+	mas_destroy(&mas);
 	mtree_unlock(mt);
 	return ret;
 }
 EXPORT_SYMBOL(mtree_alloc_cyclic);
 
+int mtree_alloc_cyclic_u64(struct maple_tree *mt, u64 *startp, void *entry,
+		u64 range_lo, u64 range_hi, u64 *next, gfp_t gfp)
+{
+	int ret;
+
+	MA_STATE(mas, mt, 0, 0);
+
+	if (!mt_is_alloc(mt))
+		return -EINVAL;
+	if (WARN_ON_ONCE(mt_is_reserved(entry)))
+		return -EINVAL;
+	mtree_lock(mt);
+	ret = mas_alloc_cyclic(&mas, startp, entry, range_lo, range_hi,
+			       next, gfp);
+	mtree_unlock(mt);
+	return ret;
+}
+EXPORT_SYMBOL(mtree_alloc_cyclic_u64);
+
 int mtree_alloc_rrange(struct maple_tree *mt, unsigned long *startp,
 		void *entry, unsigned long size, unsigned long min,
 		unsigned long max, gfp_t gfp)
+{
+	u64 start;
+	int ret;
+
+	ret = mtree_alloc_rrange_u64(mt, &start, entry, size, min, max, gfp);
+	if (!ret)
+		*startp = (unsigned long)start;
+
+	return ret;
+}
+EXPORT_SYMBOL(mtree_alloc_rrange);
+
+int mtree_alloc_rrange_u64(struct maple_tree *mt, u64 *startp, void *entry,
+		u64 size, u64 min, u64 max, gfp_t gfp)
 {
 	int ret = 0;
 
@@ -9822,7 +10004,7 @@ unlock:
 	mas_destroy(&mas);
 	return ret;
 }
-EXPORT_SYMBOL(mtree_alloc_rrange);
+EXPORT_SYMBOL(mtree_alloc_rrange_u64);
 
 /**
  * mtree_erase() - Find an index and erase the entire range.
@@ -10265,6 +10447,16 @@ void mtree_destroy(struct maple_tree *mt)
 }
 EXPORT_SYMBOL(mtree_destroy);
 
+/* The caller's next index; a range ending past ULONG_MAX ends its walk. */
+static inline unsigned long mt_find_index(u64 next)
+{
+#ifndef CONFIG_64BIT
+	if (WARN_ON_ONCE(next - 1 > ULONG_MAX))
+		return 0;
+#endif
+	return (unsigned long)next;
+}
+
 /**
  * mt_find() - Search from the start up until an entry is found.
  * @mt: The maple tree
@@ -10283,10 +10475,23 @@ EXPORT_SYMBOL(mtree_destroy);
  */
 void *mt_find(struct maple_tree *mt, unsigned long *index, unsigned long max)
 {
+	u64 idx = *index;
+	void *entry;
+
+	entry = mt_find_u64(mt, &idx, max);
+	if (entry)
+		*index = mt_find_index(idx);
+
+	return entry;
+}
+EXPORT_SYMBOL(mt_find);
+
+void *mt_find_u64(struct maple_tree *mt, u64 *index, u64 max)
+{
 	MA_STATE(mas, mt, *index, *index);
 	void *entry;
 #ifdef CONFIG_DEBUG_MAPLE_TREE
-	unsigned long copy = *index;
+	u64 copy = *index;
 #endif
 
 	trace_ma_read(TP_FCT, &mas);
@@ -10320,14 +10525,15 @@ unlock:
 		*index = mas.last + 1;
 #ifdef CONFIG_DEBUG_MAPLE_TREE
 		if (MT_WARN_ON(mt, (*index) && ((*index) <= copy)))
-			pr_err("index not increased! %lx <= %lx\n",
-			       *index, copy);
+			pr_err("index not increased! %llx <= %llx\n",
+			       (unsigned long long)*index,
+			       (unsigned long long)copy);
 #endif
 	}
 
 	return entry;
 }
-EXPORT_SYMBOL(mt_find);
+EXPORT_SYMBOL(mt_find_u64);
 
 bool mt_marked(struct maple_tree *mt, mt_mark_t mark)
 {
@@ -10360,14 +10566,28 @@ EXPORT_SYMBOL(mt_marked);
 void *mt_find_marked(struct maple_tree *mt, unsigned long *index,
 		     unsigned long max, mt_mark_t mark)
 {
+	u64 idx = *index;
+	void *entry;
+
+	entry = mt_find_marked_u64(mt, &idx, max, mark);
+	if (entry)
+		*index = mt_find_index(idx);
+
+	return entry;
+}
+EXPORT_SYMBOL(mt_find_marked);
+
+void *mt_find_marked_u64(struct maple_tree *mt, u64 *index, u64 max,
+		mt_mark_t mark)
+{
 	MA_STATE(mas, mt, *index, *index);
 	void *entry;
 #ifdef CONFIG_DEBUG_MAPLE_TREE
-	unsigned long copy = *index;
+	u64 copy = *index;
 #endif
 
 	if (mark == MT_PRESENT)
-		return mt_find(mt, index, max);
+		return mt_find_u64(mt, index, max);
 
 	if ((mark > MT_MARK_MAX) || ((*index) > max))
 		return NULL;
@@ -10383,13 +10603,15 @@ void *mt_find_marked(struct maple_tree *mt, unsigned long *index,
 		*index = mas.last + 1;
 #ifdef CONFIG_DEBUG_MAPLE_TREE
 		if (MT_WARN_ON(mt, (*index) && ((*index) <= copy)))
-			pr_err("index not increased! %lx <= %lx\n", *index, copy);
+			pr_err("index not increased! %llx <= %llx\n",
+			       (unsigned long long)*index,
+			       (unsigned long long)copy);
 #endif
 	}
 
 	return entry;
 }
-EXPORT_SYMBOL(mt_find_marked);
+EXPORT_SYMBOL(mt_find_marked_u64);
 
 void *mt_find_after_marked(struct maple_tree *mt, unsigned long *index,
 			   unsigned long max, mt_mark_t mark)
@@ -10400,6 +10622,16 @@ void *mt_find_after_marked(struct maple_tree *mt, unsigned long *index,
 	return mt_find_marked(mt, index, max, mark);
 }
 EXPORT_SYMBOL(mt_find_after_marked);
+
+void *mt_find_after_marked_u64(struct maple_tree *mt, u64 *index, u64 max,
+		mt_mark_t mark)
+{
+	if (!(*index))
+		return NULL;
+
+	return mt_find_marked_u64(mt, index, max, mark);
+}
+EXPORT_SYMBOL(mt_find_after_marked_u64);
 
 /**
  * mt_find_after() - Search from the start up until an entry is found.
@@ -10422,6 +10654,15 @@ void *mt_find_after(struct maple_tree *mt, unsigned long *index,
 	return mt_find(mt, index, max);
 }
 EXPORT_SYMBOL(mt_find_after);
+
+void *mt_find_after_u64(struct maple_tree *mt, u64 *index, u64 max)
+{
+	if (!(*index))
+		return NULL;
+
+	return mt_find_u64(mt, index, max);
+}
+EXPORT_SYMBOL(mt_find_after_u64);
 
 #ifdef CONFIG_DEBUG_MAPLE_TREE
 atomic_t maple_tree_tests_run;

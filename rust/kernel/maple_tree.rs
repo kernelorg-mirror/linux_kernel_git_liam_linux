@@ -557,7 +557,7 @@ impl<'tree, T: ForeignOwnable> MaState<'tree, T> {
     fn mas_find_raw(&mut self, max: usize) -> *mut c_void {
         // SAFETY: By the type invariants, the `ma_state` is active and we have read/write access
         // to the tree.
-        unsafe { bindings::mas_find(self.as_raw(), max) }
+        unsafe { bindings::mas_find(self.as_raw(), max as u64) }
     }
 
     /// Find the next entry in the maple tree.
