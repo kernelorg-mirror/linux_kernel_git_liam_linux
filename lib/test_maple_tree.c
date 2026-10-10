@@ -4468,6 +4468,51 @@ static noinline void __init check_empty_area_resume(struct maple_tree *mt)
 	mtree_unlock(mt);
 }
 
+/* The gap search on a regular tree goes by the NULL bits in the parents. */
+static noinline void __init check_plain_gaps(struct maple_tree *mt)
+{
+	unsigned long i;
+	MA_STATE(mas, mt, 0, 0);
+
+	for (i = 0; i < 2000; i++)
+		mtree_store_range(mt, i * 10, i * 10 + 9, xa_mk_value(i),
+				  GFP_KERNEL);
+	mt_validate(mt);
+	mtree_store_range(mt, 20000, ULONG_MAX, xa_mk_value(2000), GFP_KERNEL);
+	mt_validate(mt);
+
+	mas_lock(&mas);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_empty_area(&mas, 0, ULONG_MAX, 1) != -EBUSY);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_empty_area_rev(&mas, 0, ULONG_MAX, 1) != -EBUSY);
+	mas_unlock(&mas);
+
+	mtree_store_range(mt, 10000, 10004, NULL, GFP_KERNEL);
+	mt_validate(mt);
+	mas_lock(&mas);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_empty_area(&mas, 0, ULONG_MAX, 5));
+	MT_BUG_ON(mt, mas.index != 10000 || mas.last != 10004);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_empty_area_rev(&mas, 0, ULONG_MAX, 5));
+	MT_BUG_ON(mt, mas.index != 10000 || mas.last != 10004);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_empty_area(&mas, 0, ULONG_MAX, 6) != -EBUSY);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_empty_area_rev(&mas, 0, ULONG_MAX, 6) != -EBUSY);
+	mas_unlock(&mas);
+
+	mtree_store_range(mt, 10000, 10004, xa_mk_value(1000), GFP_KERNEL);
+	mt_validate(mt);
+	mas_lock(&mas);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_empty_area(&mas, 0, ULONG_MAX, 1) != -EBUSY);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_empty_area_rev(&mas, 0, ULONG_MAX, 1) != -EBUSY);
+	mas_unlock(&mas);
+}
+
 /*
  * The u64 API above U32_MAX, where the unsigned long calls cannot reach on
  * 32-bit.  @mt arrives as an allocation tree and leaves as a marks tree.
@@ -5489,7 +5534,15 @@ static int __init maple_tree_seed(void)
 
 	check_restart_no_node(&tree);
 
+	mt_init_flags(&tree, 0);
+	alloc_cyclic_testing(&tree);
+	mtree_destroy(&tree);
+
 	mt_init_flags(&tree, MT_FLAGS_ALLOC_RANGE);
+	check_empty_area_resume(&tree);
+	mtree_destroy(&tree);
+
+	mt_init_flags(&tree, 0);
 	check_empty_area_resume(&tree);
 	mtree_destroy(&tree);
 
@@ -5502,6 +5555,16 @@ static int __init maple_tree_seed(void)
 	mt_init_flags(&tree, MT_FLAGS_ALLOC_RANGE);
 	check_rev_gap_first(&tree);
 	mtree_destroy(&tree);
+
+	mt_init_flags(&tree, 0);
+	check_rev_gap_first(&tree);
+	mtree_destroy(&tree);
+
+	mt_init_flags(&tree, 0);
+	check_plain_gaps(&tree);
+	mtree_destroy(&tree);
+
+	check_empty_area_rev_resume(&tree, 0);
 
 	mt_init_flags(&tree, MT_FLAGS_ALLOC_RANGE);
 	check_u64_api(&tree);
