@@ -40266,6 +40266,9 @@ int maple_tree_tests(void)
 	return ret;
 }
 
+#ifdef MAPLE_FUZZ
+#include "maple-fuzz.c"
+#else
 int __weak main(void)
 {
 	int ret;
@@ -40277,3 +40280,4 @@ int __weak main(void)
 		printf("nr_allocated = %d\n", nr_allocated);
 	return ret ? EXIT_FAILURE : EXIT_SUCCESS;
 }
+#endif
