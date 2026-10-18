@@ -273,7 +273,8 @@ static long dentry2offset(struct dentry *dentry)
  */
 void simple_offset_init(struct offset_ctx *octx, struct inode *dir)
 {
-	mt_init_flags(&octx->mt, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_LOCK_EXTERN);
+	/* Single offsets: the cursor allocation needs no gap tracking. */
+	mt_init_flags(&octx->mt, MT_FLAGS_LOCK_EXTERN);
 	mt_set_external_lock(&octx->mt, &dir->i_rwsem);
 	octx->next_offset = DIR_OFFSET_MIN;
 }
