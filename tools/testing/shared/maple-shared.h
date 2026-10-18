@@ -22,6 +22,7 @@ do {                                            \
     call_rcu(&((_p_struct)->_memb), rcu_cb);    \
 } while(0);
 
+#ifndef MT_WARN_COUNTING
 /* Make WARN() fatal */
 #undef WARN
 #undef WARN_ON
@@ -39,6 +40,7 @@ do {                                            \
 	WARN(condition, "assertion failed at %s:%d\n", __FILE__, __LINE__)
 #define WARN_ONCE(condition, format...)	WARN(condition, format)
 #define WARN_ON_ONCE(condition)		WARN_ON(condition)
+#endif
 
 /* Once state for the debug macros */
 #ifndef __ONCE_LITE_IF
