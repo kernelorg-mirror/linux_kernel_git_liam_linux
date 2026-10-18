@@ -35432,9 +35432,10 @@ static unsigned long check_dfs_count(struct maple_tree *mt)
 	return count;
 }
 
-/* The nodes of a tree of @flags filled by check_dfs_fill_range(). */
-static unsigned long check_dfs_nodes(struct maple_tree *mt, unsigned int flags,
-		u64 base, unsigned long max, unsigned long range)
+/* Assert DFS node count equals @want for tree from check_dfs_fill_range(). */
+static void check_dfs_nodes(struct maple_tree *mt, unsigned int flags,
+		u64 base, unsigned long max, unsigned long range,
+		unsigned long want)
 {
 	unsigned long count;
 
@@ -35442,17 +35443,20 @@ static unsigned long check_dfs_nodes(struct maple_tree *mt, unsigned int flags,
 	check_dfs_fill_range(mt, base, max, range);
 	mt_validate(mt);
 	count = check_dfs_count(mt);
+	if (count != want) {
+		pr_err("%lu nodes, %lu expected\n", count, want);
+		mt_dump(mt, mt_dump_dec);
+	}
 	mtree_destroy(mt);
-	return count;
+	MT_BUG_ON(mt, count != want);
 }
 
 static void check_dfs_preorder(struct maple_tree *mt)
 {
-	/* Nodes for 64-bit pivots: range leaves, then dense. */
-	const unsigned long plain64 = 74, plain64_dense = 39;
-	const unsigned long alloc64 = 77, alloc64_dense = 40;
+	const unsigned long plain64 = 74, plain64_single = 39;
+	const unsigned long alloc64 = 77, alloc64_single = 40;
 	unsigned long plain32, plain32_dense, alloc32, alloc32_dense;
-	unsigned long count, max = 1000;
+	unsigned long max = 1000;
 	u64 hi = (u64)U32_MAX + 1;
 
 	if (MAPLE_32BIT) {
@@ -35468,28 +35472,20 @@ static void check_dfs_preorder(struct maple_tree *mt)
 	}
 
 	if (!MAPLE_32BIT) {
-		/* Plain tree, 64-bit nodes (above UINT_MAX). */
-		count = check_dfs_nodes(mt, 0, hi, max, 1);
-		MT_BUG_ON(mt, count != plain64);
-		count = check_dfs_nodes(mt, 0, hi, max, 0);
-		MT_BUG_ON(mt, count != plain64_dense);
+		check_dfs_nodes(mt, 0, hi, max, wide(1) - 1, plain64);
+		check_dfs_nodes(mt, 0, hi, max, 0, plain64_single);
 
-		/* Alloc tree, 64-bit nodes. */
-		count = check_dfs_nodes(mt, MT_FLAGS_ALLOC_RANGE, hi, max, 1);
-		MT_BUG_ON(mt, count != alloc64);
-		count = check_dfs_nodes(mt, MT_FLAGS_ALLOC_RANGE, hi, max, 0);
-		MT_BUG_ON(mt, count != alloc64_dense);
+		check_dfs_nodes(mt, MT_FLAGS_ALLOC_RANGE, hi, max, wide(1) - 1,
+				alloc64);
+		check_dfs_nodes(mt, MT_FLAGS_ALLOC_RANGE, hi, max, 0,
+				alloc64_single);
 	}
 
-	count = check_dfs_nodes(mt, 0, 0, max, 1);
-	MT_BUG_ON(mt, count != plain32);
-	count = check_dfs_nodes(mt, 0, 0, max, 0);
-	MT_BUG_ON(mt, count != plain32_dense);
+	check_dfs_nodes(mt, 0, 0, max, 1, plain32);
+	check_dfs_nodes(mt, 0, 0, max, 0, plain32_dense);
 
-	count = check_dfs_nodes(mt, MT_FLAGS_ALLOC_RANGE, 0, max, 1);
-	MT_BUG_ON(mt, count != alloc32);
-	count = check_dfs_nodes(mt, MT_FLAGS_ALLOC_RANGE, 0, max, 0);
-	MT_BUG_ON(mt, count != alloc32_dense);
+	check_dfs_nodes(mt, MT_FLAGS_ALLOC_RANGE, 0, max, 1, alloc32);
+	check_dfs_nodes(mt, MT_FLAGS_ALLOC_RANGE, 0, max, 0, alloc32_dense);
 
 	rcu_barrier();
 }
@@ -35737,11 +35733,7 @@ static void check_born32_split(struct maple_tree *mt, unsigned int flags,
 	mtree_destroy(mt);
 }
 
-/*
- * A full 32-bit leaf promoted by a store above U32_MAX splits into 64-bit.
- * With a @range of 0 the entries before it are in dense leaves, which take
- * some of what the split would put in 64-bit leaves.
- */
+/* Promoted full 32-bit leaf splits with a 64-bit tail reaching U64_MAX. */
 static void check_born32_promote_split(struct maple_tree *mt,
 		unsigned int flags, unsigned long range)
 {
@@ -35775,7 +35767,6 @@ static void check_born32_promote_split(struct maple_tree *mt,
 	mtree_destroy(mt);
 }
 
-/* A 64-bit value in a deep 32-bit tree widens the 4G seam nodes. */
 static void check_born32_deep_promote(struct maple_tree *mt,
 				      unsigned int flags)
 {
@@ -35962,12 +35953,7 @@ static void check_born32_promote_gap(struct maple_tree *mt, unsigned int flags)
 	mtree_destroy(mt);
 }
 
-/*
- * A NULL stored over the first entry of a 64-bit leaf joins the NULL ending
- * the 32-bit leaf before it.  The data straddles the 4G seam, so a level can
- * need three nodes; the store was sized for two by the width of its own leaf
- * and ran out of nodes.
- */
+/* NULL joining across the 4G seam spans mixed widths (needs 3 nodes/level). */
 static void check_born32_null_join(struct maple_tree *mt, unsigned int flags)
 {
 	u64 hi = (u64)U32_MAX + 1, seam, start, last;
@@ -36026,15 +36012,12 @@ static void check_born32_null_join(struct maple_tree *mt, unsigned int flags)
 	mtree_destroy(mt);
 }
 
-/*
- * A full 32-bit leaf splitting beside the 64-bit leaf on the 4G seam splits on
- * its own.  Pushed into the other width, the data ran past two 64-bit leaves
- * and split three ways, one node more than the split had.
- */
+/* Splitting full 32-bit leaf beside >4G 64-bit leaf must keep 2-node budget. */
 static void check_born32_push_seam(struct maple_tree *mt, unsigned int flags)
 {
 	u64 hi = (u64)U32_MAX + 1, index, lo, last;
 	unsigned int cap32, cap64, count, want;
+	unsigned long nodes;
 	MA_STATE(mas, mt, 0, 0);
 
 	mt_init_flags(mt, flags);
@@ -36045,7 +36028,6 @@ static void check_born32_push_seam(struct maple_tree *mt, unsigned int flags)
 					    GFP_KERNEL));
 	MT_BUG_ON(mt, mt_height(mt) != 2);
 
-	/* The 64-bit leaf on the 4G seam and the 32-bit leaf before it. */
 	mas_lock(&mas);
 	mas_set_range(&mas, hi, hi);
 	MT_BUG_ON(mt, mas_walk(&mas) != xa_mk_value(hi));
@@ -36059,18 +36041,13 @@ static void check_born32_push_seam(struct maple_tree *mt, unsigned int flags)
 	cap32 = mt_slots[mas_node_type(&mas, mas.node)];
 	mas_unlock(&mas);
 
-	/*
-	 * The split's data is the full 32-bit leaf and one more.  Pushed over
-	 * the 4G seam, one short of a 32-bit leaf would stay and the rest had to
-	 * fit a 64-bit leaf, while the whole exceeded two of them and one.
-	 */
 	want = 2 * cap64 - cap32 + 1;
 	if (want > cap64 - 3)
 		return;
 
 	/*
 	 * A 32-bit host's leaves hold more, so the promotion leaves more than
-	 * that on the 4G seam: the first entries of its leaf become one NULL.
+	 * that in the 64-bit leaf: its first entries become one NULL.
 	 */
 	if (count > want) {
 		mas_lock(&mas);
@@ -36095,18 +36072,20 @@ static void check_born32_push_seam(struct maple_tree *mt, unsigned int flags)
 						    GFP_KERNEL));
 	fill_leaf(mt, index, 2);
 
-	/* One more entry: the 32-bit leaf splits, the 64-bit one is untouched. */
+	nodes = check_dfs_count(mt);
 	MT_BUG_ON(mt, !leaf_wide_entry(mt, index, 2, &lo));
 	MT_BUG_ON(mt, mtree_store_range_u64(mt, lo, lo, xa_mk_value(0xbad),
 					    GFP_KERNEL));
 	mt_validate(mt);
+	MT_BUG_ON(mt, check_dfs_count(mt) > nodes + 1);
 	mas_lock(&mas);
 	mas_set_range(&mas, lo, lo);
 	MT_BUG_ON(mt, mas_walk(&mas) != xa_mk_value(0xbad));
 	MT_BUG_ON(mt, !node_is_32b(mas_node_type(&mas, mas.node)));
 	mas_set_range(&mas, hi, hi);
 	MT_BUG_ON(mt, mas_walk(&mas) != xa_mk_value(hi));
-	MT_BUG_ON(mt, mas_data_end(&mas) + 1 != want);
+	MT_BUG_ON(mt, node_is_32b(mas_node_type(&mas, mas.node)));
+	MT_BUG_ON(mt, mas_data_end(&mas) + 1 < want);
 	mas_unlock(&mas);
 	MT_BUG_ON(mt, mtree_load_u64(mt, lo + 1) == xa_mk_value(0xbad));
 	mtree_destroy(mt);
@@ -36201,11 +36180,7 @@ static void check_born32_span_null_end(struct maple_tree *mt, unsigned int flags
 	mtree_destroy(mt);
 }
 
-/*
- * A 64-bit node below the 4G seam beside a 32-bit one.  A spanning store from
- * the 32-bit node through all of the 64-bit one leaves data that is born
- * 32-bit, so the 32-bit minimum decides whether it takes a sibling.
- */
+/* Check born-32 child width after 64-bit split and spanning min threshold. */
 static void check_born32_span_sib(struct maple_tree *mt, unsigned int flags)
 {
 	u64 hi = (u64)U32_MAX + 1, a, a_max, r_max, i;
@@ -36219,7 +36194,6 @@ static void check_born32_span_sib(struct maple_tree *mt, unsigned int flags)
 		MT_BUG_ON(mt, mtree_store_range_u64(mt, i * 16, i * 16 + 15,
 						    xa_mk_value(i), GFP_KERNEL));
 
-	/* Grow above 4G until the 64-bit node splits, its first half below. */
 	for (i = 0, end = 1; end < 2; i++) {
 		MT_BUG_ON(mt, mtree_store_range_u64(mt, hi + i * 16,
 						    hi + i * 16 + 15,
@@ -36252,17 +36226,13 @@ static void check_born32_span_sib(struct maple_tree *mt, unsigned int flags)
 	type = mas_node_type(&mas, mas.node);
 	end = mas_data_end(&mas);
 	r_max = mas.max;
-	MT_BUG_ON(mt, mte_parent_slot(mas.node) != 1 || r_max > U32_MAX);
+	MT_BUG_ON(mt, mte_parent_slot(mas.node) != 1 ||
+		      r_max - a_max - 1 > U32_MAX);
 	mas_unlock(&mas);
 
 	MT_BUG_ON(mt, node_is_32b(type) !=
 		      (end >= mt_min_slots[node_born_type(type, 0)]));
-	if (node_is_32b(type)) {
-		mtree_destroy(mt);
-		return;
-	}
 
-	/* From the last entry of child k through all of the 64-bit node. */
 	MT_BUG_ON(mt, mtree_store_range_u64(mt, a, r_max, v, GFP_KERNEL));
 	mt_validate(mt);
 	MT_BUG_ON(mt, mtree_load_u64(mt, a - 1) != xa_mk_value(a / 16 - 1));
@@ -37227,11 +37197,7 @@ static void check_born32_marks(struct maple_tree *mt, unsigned int flags)
 	mtree_destroy(mt);
 }
 
-/*
- * Sweep NULL and value stores of many widths across the 4G seam of a promoted
- * tree: every alignment of a 32-bit left path against a 64-bit right path,
- * with the parents on both sides at every fullness.
- */
+/* Sweep NULL/value stores across the 4G seam across parent fill levels. */
 static void check_born32_seam_sweep(struct maple_tree *mt, unsigned int flags)
 {
 	static const unsigned long widths[] = { 0, 2, 8, 32, 128, 512 };
@@ -37283,24 +37249,25 @@ static void check_born32_seam_sweep(struct maple_tree *mt, unsigned int flags)
 }
 
 /*
- * A store across the 4G seam is written as a 64-bit leaf, so it only needs the
+ * A store whose data spans more than 4G is written 64-bit, so it only needs the
  * 64-bit minimum.  Keep the 32-bit minimum and no neighbour is pulled in.
  */
 static void check_born32_seam_min(struct maple_tree *mt, unsigned int flags)
 {
-	u64 hi = (u64)U32_MAX + 1, l_min, r_max, i;
+	u64 hi = (u64)U32_MAX + 1, far = hi + 8000, l_min, r_max, i;
 	unsigned char keep, kl, kr, l_end, r_end;
 	struct maple_enode *prev, *next;
-	enum maple_type lt, rt;
+	enum maple_type lt;
 	MA_STATE(mas, mt, 0, 0);
 
 	mt_init_flags(mt, flags);
 	for (i = 0; i < 2000; i++)
 		MT_BUG_ON(mt, mtree_store_range_u64(mt, i * 2, i * 2 + 1,
 						    xa_mk_value(i), GFP_KERNEL));
+	/* Pairs more than 4G past the leaf the store starts in. */
 	for (i = 0; i < 200; i++)
-		MT_BUG_ON(mt, mtree_store_range_u64(mt, hi + i * 2,
-				hi + i * 2 + 1, xa_mk_value(i), GFP_KERNEL));
+		MT_BUG_ON(mt, mtree_store_range_u64(mt, far + i * 2,
+				far + i * 2 + 1, xa_mk_value(i), GFP_KERNEL));
 
 	mas_lock(&mas);
 	mas_set_range(&mas, 3000, 3000);
@@ -37312,9 +37279,8 @@ static void check_born32_seam_min(struct maple_tree *mt, unsigned int flags)
 	MT_BUG_ON(mt, !mas_walk(&mas));
 	prev = mas.node;
 
-	mas_set_range(&mas, hi + 200, hi + 200);
+	mas_set_range(&mas, far + 200, far + 200);
 	MT_BUG_ON(mt, !mas_walk(&mas));
-	rt = mas_node_type(&mas, mas.node);
 	r_max = mas.max;
 	r_end = mas.end;
 	mas_set_range(&mas, r_max + 1, r_max + 1);
@@ -37322,9 +37288,9 @@ static void check_born32_seam_min(struct maple_tree *mt, unsigned int flags)
 	next = mas.node;
 	mas_unlock(&mas);
 
-	MT_BUG_ON(mt, !node_is_32b(lt) || node_is_32b(rt));
+	MT_BUG_ON(mt, !node_is_32b(lt) || r_max - l_min <= U32_MAX);
 	keep = mt_min_slots[lt];
-	MT_BUG_ON(mt, keep <= mt_min_slots[rt]);
+	MT_BUG_ON(mt, keep <= mt_min_slots[node_transition_type(lt)]);
 	/* The NULL is one of the entries kept. */
 	kr = min_t(unsigned char, r_end, (keep - 2));
 	kl = keep - 1 - kr;
@@ -38061,13 +38027,14 @@ static noinline void __init check_spanning_write(struct maple_tree *mt)
  * one that will not cause the node to be completely consumed on rebalance.
  */
 static __init unsigned long find_val_null_surrounded(struct ma_state *mas,
-		unsigned long base, unsigned long from, int nvals)
+		unsigned long base, unsigned long unit, unsigned long from,
+		int nvals)
 {
 	unsigned char span = 2 * nvals - 1;
 	unsigned long v;
 
 	for (v = from; v <= 990; v += 10) {
-		mas_set(mas, base + v);
+		mas_set(mas, base + v * unit);
 		if (!mas_walk(mas))
 			continue;
 		if (mas->offset < 1 || mas->offset + span > mas->end)
@@ -38079,61 +38046,65 @@ static __init unsigned long find_val_null_surrounded(struct ma_state *mas,
 	return 0;
 }
 
-/* Writes to a NULL area that are adjacent to other NULLs */
+/*
+ * Writes to a NULL area that are adjacent to other NULLs.  Every index is
+ * @unit indexes from @base.
+ */
 static __init void check_null_expand_base(struct maple_tree *mt,
-		unsigned long base)
+		unsigned long base, unsigned long unit)
 {
 	unsigned long i, max = 100, v;
 	unsigned char data_end;
 	MA_STATE(mas, mt, 0, 0);
 
 	for (i = 0; i <= max; i++)
-		mtree_test_store_range(mt, base + i * 10, base + i * 10 + 5, &i);
+		mtree_test_store_range(mt, base + i * 10 * unit,
+				       base + (i * 10 + 5) * unit, &i);
 	/* A surrounded value must sit in a leaf under an internal node. */
 	MT_BUG_ON(mt, mt_height(mt) < 2);
 	mas_lock(&mas);
 
 	/* Test expanding null at start. */
-	v = find_val_null_surrounded(&mas, base, 10, 1);
+	v = find_val_null_surrounded(&mas, base, unit, 10, 1);
 	MT_BUG_ON(mt, !v);
 	data_end = mas_data_end(&mas);
-	mas_set_range(&mas, base + v - 1, base + v + 3);
+	mas_set_range(&mas, base + (v - 1) * unit, base + (v + 3) * unit);
 	mas_store_gfp(&mas, NULL, GFP_KERNEL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v + 3) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v + 3) * unit) != NULL);
 	MT_BUG_ON(mt, data_end != mas_data_end(&mas));
 
 	/* Test expanding null at end. */
-	v = find_val_null_surrounded(&mas, base, v + 20, 1);
+	v = find_val_null_surrounded(&mas, base, unit, v + 20, 1);
 	MT_BUG_ON(mt, !v);
 	data_end = mas_data_end(&mas);
-	mas_set_range(&mas, base + v + 4, base + v + 7);
+	mas_set_range(&mas, base + (v + 4) * unit, base + (v + 7) * unit);
 	mas_store_gfp(&mas, NULL, GFP_KERNEL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v + 4) != NULL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v + 9) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v + 4) * unit) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v + 9) * unit) != NULL);
 	MT_BUG_ON(mt, data_end != mas_data_end(&mas));
 
 	/* Test expanding null at start and end. */
-	v = find_val_null_surrounded(&mas, base, v + 20, 1);
+	v = find_val_null_surrounded(&mas, base, unit, v + 20, 1);
 	MT_BUG_ON(mt, !v);
 	data_end = mas_data_end(&mas);
-	mas_set_range(&mas, base + v, base + v + 5);
+	mas_set_range(&mas, base + v * unit, base + (v + 5) * unit);
 	mas_store_gfp(&mas, NULL, GFP_KERNEL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v - 1) != NULL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v) != NULL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v + 5) != NULL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v + 6) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v - 1) * unit) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + v * unit) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v + 5) * unit) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v + 6) * unit) != NULL);
 	MT_BUG_ON(mt, data_end - 2 != mas_data_end(&mas));
 
 	/* Test expanding null across multiple slots. */
-	v = find_val_null_surrounded(&mas, base, v + 20, 2);
+	v = find_val_null_surrounded(&mas, base, unit, v + 20, 2);
 	MT_BUG_ON(mt, !v);
 	data_end = mas_data_end(&mas);
-	mas_set_range(&mas, base + v, base + v + 15);
+	mas_set_range(&mas, base + v * unit, base + (v + 15) * unit);
 	mas_store_gfp(&mas, NULL, GFP_KERNEL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v - 1) != NULL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v) != NULL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v + 15) != NULL);
-	MT_BUG_ON(mt, mtree_load(mt, base + v + 16) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v - 1) * unit) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + v * unit) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v + 15) * unit) != NULL);
+	MT_BUG_ON(mt, mtree_load(mt, base + (v + 16) * unit) != NULL);
 	MT_BUG_ON(mt, data_end - 4 != mas_data_end(&mas));
 	mas_unlock(&mas);
 }
@@ -38142,12 +38113,12 @@ static noinline void __init check_null_expand(struct maple_tree *mt)
 {
 	unsigned int flags __maybe_unused = mt->ma_flags;
 
-	check_null_expand_base(mt, 0);
+	check_null_expand_base(mt, 0, 1);
 #if CONFIG_64BIT
-	/* Re-run with 64-bit nodes. */
+	/* Re-run with 64-bit nodes: entries wider than 4G above UINT_MAX. */
 	mtree_destroy(mt);
 	mt_init_flags(mt, flags);
-	check_null_expand_base(mt, 0x100000000UL);
+	check_null_expand_base(mt, 0x100000000UL, 1UL << 33);
 #endif
 }
 /* End of NULL area expansions */
@@ -39361,7 +39332,8 @@ static noinline void __init check_multilevel_triple_split(struct maple_tree *mt)
 	for (i = 0; i <= 1200; i++) {
 		val = i*10;
 		val2 = (i+1)*10;
-		check_store_range(mt, base + val, base + val2, xa_mk_value(val), 0);
+		check_store_range(mt, base + wide(val), base + wide(val2),
+				  xa_mk_value(val), 0);
 		MT_BUG_ON(mt, mt_height(mt) >= 4);
 		mt_validate(mt);
 	}
@@ -39573,7 +39545,7 @@ static bool __init leaf_can_lose(struct ma_state *mas, unsigned long n)
 	if (ma_is_dense(type))
 		return ma_dense_count(mas->tree, ma_slots(mas_mn(mas), type), 0,
 				      mas->max - mas->min) - n + 1 >
-		       mt_slots[mt_leaf_type(mas->tree, mas->max)] - 1;
+		       mt_slots[mt_leaf_type(mas->tree)] - 1;
 
 	return mas_data_end(mas) >= mas_min_slot_count(mas, mas->node) + n;
 }
@@ -39997,11 +39969,17 @@ static noinline void __init check_dense_merge(struct maple_tree *mt,
 	u64 b_max = U64_MAX, a_max = U64_MAX;
 	void *v = xa_mk_value(0x5eed);
 	bool merged = false;
+	enum maple_type leaf;
 	unsigned char slots;
 	MA_STATE(mas, mt, 0, 0);
 
 	mt_init_flags(mt, flags);
 	slots = mt_slots[mt_dense_type(mt)];
+	/* Overflow needs leaf + min_slots + 5-index span <= dense capacity. */
+	leaf = mt_leaf_type(mt);
+	if (mt_slots[leaf] + mt_min_slots[leaf] + 5 > slots)
+		return;
+
 	for (i = hi; i < hi + 1000; i++) {
 		MT_BUG_ON(mt, mtree_store_range_u64(mt, i, i, xa_mk_value(i - hi),
 						    GFP_KERNEL));
