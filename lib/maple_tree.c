@@ -63,6 +63,7 @@
 #include <linux/export.h>
 #include <linux/slab.h>
 #include <linux/limits.h>
+#include <linux/unroll.h>
 #include <asm/barrier.h>
 
 #define CREATE_TRACE_POINTS
@@ -1931,55 +1932,42 @@ static inline struct maple_enode *mas_start_wr(struct ma_state *mas)
  * @pivots: The array of pivots in the node
  * @span: The maximum value in the node, as a delta from its minimum
  *
- * Uses metadata to find the end of the data when possible.
+ * A full node's last pivot is below its span, the implied last slot holding
+ * the rest; any other node ends at the span, on its last entry's pivot or an
+ * unused one, and its metadata holds the end.
  * Return: The zero indexed last slot with data (may be null).
  */
 static __always_inline
 unsigned char ma_data_end64(struct maple_node *node,
 		enum maple_type type, u64 *pivots, u64 span)
 {
-	unsigned char offset;
-	u64 last;
-
 	if (!pivots)
 		return 0;
 
 	if (type == maple_arange_64)
 		return ma_meta_end(node, type);
 
-	offset = mt_pivots[type] - 1;
-	last = pivots[offset];
-	if (likely(!last))
-		return ma_meta_end(node, type);
+	if (pivots[mt_pivots[type] - 1] < span)
+		return mt_pivots[type];
 
-	if (likely(last == span))
-		return offset;
-
-	return mt_pivots[type];
+	return ma_meta_end(node, type);
 }
 
 static __always_inline
 unsigned char ma_data_end32(struct maple_node *node,
 		enum maple_type type, u32 *pivots, u32 span)
 {
-	unsigned char offset;
-	u32 last;
-
 	if (!pivots)
 		return 0;
 
 	if (type == maple_arange_32)
 		return ma_meta_end(node, type);
 
-	offset = mt_pivots[type] - 1;
-	last = pivots[offset];
-	if (likely(!last))
-		return ma_meta_end(node, type);
+	/* A full node's last pivot is strictly below its span. */
+	if (pivots[mt_pivots[type] - 1] < span)
+		return mt_pivots[type];
 
-	if (likely(last == span))
-		return offset;
-
-	return mt_pivots[type];
+	return ma_meta_end(node, type);
 }
 /* ma_data_end() - Width-aware data end for @node, from its range. */
 static __always_inline
@@ -2855,6 +2843,66 @@ static unsigned char ma_dense_count(struct maple_tree *mt, void __rcu **slots,
 }
 
 /*
+ * ma_scan32() - Find the first pivot at or above delta @r.
+ *
+ * Unused pivots hold all ones so non-full nodes stop without reading data_end.
+ * Unrolling gives one predicted exit branch per level instead of serializing
+ * the next node load behind a branchless count.
+ */
+static __always_inline
+unsigned int ma_scan32(const u32 *pivots, unsigned int count, u32 r)
+{
+	unsigned int offset;
+
+	unrolled_count(MAPLE_NODE_SLOTS)
+	for (offset = 0; offset < count; offset++) {
+		if (READ_ONCE(pivots[offset]) >= r)
+			break;
+	}
+
+	return offset;
+}
+
+static __always_inline
+unsigned int ma_scan64(const u64 *pivots, unsigned int count, u64 r)
+{
+	unsigned int offset;
+
+	unrolled_count(MAPLE_NODE_SLOTS)
+	for (offset = 0; offset < count; offset++) {
+		if (READ_ONCE(pivots[offset]) >= r)
+			break;
+	}
+
+	return offset;
+}
+
+static __always_inline unsigned int ma_scan_node(struct maple_node *node,
+		enum maple_type type, unsigned int count, u64 rel)
+{
+	if (node_is_32b(type))
+		return ma_scan32(ma_pivots32(node, type), count, rel);
+
+	return ma_scan64(ma_pivots(node, type), count, rel);
+}
+
+/* Read pivot @offset of @node; @once avoids tearing/reloading on RCU leaves. */
+static __always_inline u64 ma_read_piv(struct maple_node *node,
+		enum maple_type type, unsigned int offset, bool once)
+{
+	u64 *pivots;
+
+	if (node_is_32b(type)) {
+		u32 *pivots32 = ma_pivots32(node, type);
+
+		return once ? READ_ONCE(pivots32[offset]) : pivots32[offset];
+	}
+
+	pivots = ma_pivots(node, type);
+	return once ? READ_ONCE(pivots[offset]) : pivots[offset];
+}
+
+/*
  * mas_wr_dense_walk() - Locate @mas->index (and its NULL run, if NULL) in a
  * dense leaf.
  */
@@ -3210,8 +3258,8 @@ u64 node_copy(struct ma_state *mas, const struct ma_layout *s,
 }
 
 /*
- * ma_clear_range() - Clear slots @from to @to of a node laid out as @l, with
- * their pivots and their gaps or marks.
+ * ma_clear_range() - Clear slots/gaps/marks in @from..@to and set unused
+ * pivots to all ones.
  */
 static inline void ma_clear_range(const struct ma_layout *l, unsigned char from,
 		unsigned char to)
@@ -3234,9 +3282,9 @@ static inline void ma_clear_range(const struct ma_layout *l, unsigned char from,
 		return;
 
 	if (l->t.is32)
-		memset(ma_layout_p32(l) + from, 0, size * sizeof(u32));
+		memset(ma_layout_p32(l) + from, 0xff, size * sizeof(u32));
 	else
-		memset(ma_layout_p64(l) + from, 0, size * sizeof(u64));
+		memset(ma_layout_p64(l) + from, 0xff, size * sizeof(u64));
 }
 
 static inline void node_clear_range(struct maple_node *node,
@@ -3248,12 +3296,7 @@ static inline void node_clear_range(struct maple_node *node,
 	ma_clear_range(&l, from, to);
 }
 
-/*
- * ma_finalise() - Zero out the unused area of a node laid out as @l and
- * populate its metadata.
- * @l: The layout
- * @end: the first offset that is not used.
- */
+/* ma_finalise() - Clear unused tail from @end and set metadata on @l. */
 static noinline void ma_finalise(const struct ma_layout *l, unsigned char end)
 {
 	unsigned char max_end = mt_slots[l->t.type];
@@ -3334,14 +3377,14 @@ static inline void ma_leaf_clear_tail(const struct ma_layout *l,
 
 		for (i = new_end + 1; i < last; i++) {
 			slots[i] = NULL;
-			p[i] = 0;
+			p[i] = U32_MAX;
 		}
 	} else {
 		u64 *p = ma_layout_p64(l);
 
 		for (i = new_end + 1; i < last; i++) {
 			slots[i] = NULL;
-			p[i] = 0;
+			p[i] = U64_MAX;
 		}
 	}
 	slots[last] = NULL;
@@ -3362,64 +3405,75 @@ struct ma_walk {
 };
 
 /*
- * ma_walk_node() - Take one descend step through @node toward @index.
+ * ma_walk_node() - Step through one non-dense node toward @index.
  *
- * The pivot width (32-bit / 64-bit) is resolved once and each arm reads through
- * the correctly-typed pointer - never a u32 array viewed as u64.  Returns the
- * slot holding @index: its content and offset, the node's data end, and
- * [min, max] narrowed to its range.  A rebalance can leave a 64-bit node under
- * a 32-bit parent, so the width is read from @node, not assumed from the
- * descent.  Not for dense leaves.
- *
- * The layout of a node follows from its type, so the callers pass @type as a
- * constant and the pivot count and the slot and metadata offsets are
- * immediates.
+ * Rebalance can leave a 64-bit node under a 32-bit parent, so pivot width
+ * comes from @type rather than the parent.  Callers pass @type as a constant.
  */
+/* Verify leaf walk bounds and slot against concurrent wr_slot_store(). */
+static __always_inline bool ma_leaf_walk_valid(struct maple_tree *mt,
+		struct maple_node *node, enum maple_type type,
+		void __rcu **slots, unsigned int offset, unsigned int count,
+		u64 rel, u64 piv_prev, u64 piv_next, void *entry)
+{
+	if (offset &&
+	    (piv_prev >= rel ||
+	     ma_read_piv(node, type, offset - 1, true) != piv_prev))
+		return false;
+
+	if (offset < count &&
+	    (piv_next < rel ||
+	     ma_read_piv(node, type, offset, true) != piv_next))
+		return false;
+
+	return mt_slot(mt, slots, offset) == entry;
+}
+
 static __always_inline
 struct ma_walk ma_walk_node(struct maple_tree *mt, struct maple_node *node,
 		enum maple_type type, u64 index, u64 min, u64 max)
 {
-	struct ma_walk w = { .min = min, .max = max, .offset = 0 };
+	struct ma_walk w;
+	unsigned int count = mt_pivots[type];
+	unsigned int offset, i_prev, i_next;
+	bool leaf = ma_is_leaf(type);
+	void __rcu **slots = ma_slots(node, type);
+	u64 piv_prev, piv_next;
 	u64 rel = index - min;
 
 	/*
 	 * The pivots are deltas from @min, so @index is compared as one; the
 	 * walk only enters a node holding @index, so it fits a 32-bit node's u32.
 	 */
-	if (node_is_32b(type)) {
-		u32 *pivots = ma_pivots32(node, type);
-		u32 r = (u32)rel;
+	offset = ma_scan_node(node, type, count, rel);
+	i_prev = offset - (offset != 0);
+	i_next = offset - (offset == count);
+	piv_prev = ma_read_piv(node, type, i_prev, leaf);
+	piv_next = ma_read_piv(node, type, i_next, leaf);
 
-		w.end = ma_data_end32(node, type, pivots, max - min);
-		if (pivots[0] >= r) {
-			w.max = min + pivots[0];
-		} else {
-			for (w.offset = 1; w.offset < w.end; w.offset++) {
-				if (pivots[w.offset] >= r) {
-					w.max = min + pivots[w.offset];
-					break;
-				}
-			}
-			w.min = min + pivots[w.offset - 1] + 1;
+	if (leaf) {
+		unsigned char end = ma_meta_end(node, type);
+
+		w.end = ma_read_piv(node, type, count - 1, true) < max - min ?
+			count : end;
+		/* Pairs with mas_wr_slot_store() smp_wmb(). */
+		smp_rmb();
+		w.entry = mt_slot(mt, slots, offset);
+		/* Order slot load before rechecking bounds and slot. */
+		smp_rmb();
+		if (unlikely(!ma_leaf_walk_valid(mt, node, type, slots, offset,
+						 count, rel, piv_prev, piv_next,
+						 w.entry))) {
+			w.offset = MAPLE_NODE_SLOTS;
+			return w;
 		}
 	} else {
-		u64 *pivots = ma_pivots(node, type);
-
-		w.end = ma_data_end64(node, type, pivots, max - min);
-		if (pivots[0] >= rel) {
-			w.max = min + pivots[0];
-		} else {
-			for (w.offset = 1; w.offset < w.end; w.offset++) {
-				if (pivots[w.offset] >= rel) {
-					w.max = min + pivots[w.offset];
-					break;
-				}
-			}
-			w.min = min + pivots[w.offset - 1] + 1;
-		}
+		w.entry = mt_slot(mt, slots, offset);
 	}
 
-	w.entry = mt_slot(mt, ma_slots(node, type), w.offset);
+	w.min = offset ? min + piv_prev + 1 : min;
+	w.max = offset < count ? min + piv_next : max;
+	w.offset = offset;
 	return w;
 }
 
@@ -3485,16 +3539,22 @@ static __always_inline void *mas_range_walk(struct ma_state *mas,
 				;
 			w.max = min + i;
 		}
-	} else if (base == maple_leaf_32) {
-		w = ma_walk_node(mas->tree, node, maple_leaf_32 | bits, index,
-				 min, max);
+		if (unlikely(ma_dead_node(node)))
+			goto dead_node;
 	} else {
-		w = ma_walk_node(mas->tree, node, maple_leaf_64 | bits, index,
-				 min, max);
+		do {
+			if (base == maple_leaf_32)
+				w = ma_walk_node(mas->tree, node,
+						 maple_leaf_32 | bits, index,
+						 min, max);
+			else
+				w = ma_walk_node(mas->tree, node,
+						 maple_leaf_64 | bits, index,
+						 min, max);
+			if (unlikely(ma_dead_node(node)))
+				goto dead_node;
+		} while (unlikely(w.offset >= MAPLE_NODE_SLOTS));
 	}
-
-	if (unlikely(ma_dead_node(node)))
-		goto dead_node;
 
 	mas->end = w.end;
 	mas->offset = w.offset;
@@ -5428,34 +5488,68 @@ static __always_inline
 struct ma_lookup ma_lookup_node(struct maple_tree *mt, struct maple_node *node,
 		enum maple_type type, u64 index, u64 min)
 {
-	struct ma_lookup l = { .min = min };
-	unsigned char end = mt_pivots[type];
-	unsigned char offset = 0;
+	struct ma_lookup l;
+	unsigned int count = mt_pivots[type];
+	unsigned int offset, i;
 	u64 rel = index - min;
 
 	if (node_is_32b(type)) {
 		u32 *pivots = ma_pivots32(node, type);
-		u32 r = (u32)rel;
 
-		if (pivots[0] < r) {
-			offset = 1;
-			while (offset < end && pivots[offset] < r)
-				offset++;
-			l.min = min + pivots[offset - 1] + 1;
-		}
+		offset = ma_scan32(pivots, count, rel);
+		i = offset - (offset != 0);
+		l.min = offset ? min + pivots[i] + 1 : min;
 	} else {
 		u64 *pivots = ma_pivots(node, type);
 
-		if (pivots[0] < rel) {
-			offset = 1;
-			while (offset < end && pivots[offset] < rel)
-				offset++;
-			l.min = min + pivots[offset - 1] + 1;
-		}
+		offset = ma_scan64(pivots, count, rel);
+		i = offset - (offset != 0);
+		l.min = offset ? min + pivots[i] + 1 : min;
 	}
 
 	l.entry = mt_slot(mt, ma_slots(node, type), offset);
 	return l;
+}
+
+/* Verify leaf lookup bounds and slot against concurrent wr_slot_store(). */
+static __always_inline bool ma_leaf_piv_valid(struct maple_tree *mt,
+		struct maple_node *node, enum maple_type type,
+		void __rcu **slots, unsigned int offset, unsigned int count,
+		u64 rel, void *entry)
+{
+	if (offset && ma_read_piv(node, type, offset - 1, true) >= rel)
+		return false;
+
+	if (offset < count && ma_read_piv(node, type, offset, true) < rel)
+		return false;
+
+	return mt_slot(mt, slots, offset) == entry;
+}
+
+/* Lookup @index in leaf @node, retrying locally on concurrent wr_slot_store(). */
+static __always_inline void *ma_lookup_leaf(struct maple_tree *mt,
+		struct maple_node *node, enum maple_type type, u64 index,
+		u64 min)
+{
+	unsigned int count = mt_pivots[type];
+	void __rcu **slots = ma_slots(node, type);
+	u64 rel = index - min;
+	unsigned int offset;
+	void *entry;
+
+	do {
+		offset = ma_scan_node(node, type, count, rel);
+		/* Pairs with mas_wr_slot_store() smp_wmb(). */
+		smp_rmb();
+		entry = mt_slot(mt, slots, offset);
+		/* Order slot load before rechecking pivots and slot. */
+		smp_rmb();
+		if (likely(ma_leaf_piv_valid(mt, node, type, slots, offset,
+					     count, rel, entry)))
+			return entry;
+	} while (!ma_dead_node(node));
+
+	return NULL;
 }
 
 static __always_inline void *ma_lookup_walk(struct maple_tree *mt,
@@ -5488,11 +5582,11 @@ static __always_inline void *ma_lookup_walk(struct maple_tree *mt,
 		WARN_ON_ONCE(index - l.min >= mt_slots[type]);
 		l.entry = mt_slot(mt, ma_slots(node, type), index - l.min);
 	} else if (base == maple_leaf_32) {
-		l = ma_lookup_node(mt, node, maple_leaf_32 | bits, index,
-				   l.min);
+		l.entry = ma_lookup_leaf(mt, node, maple_leaf_32 | bits, index,
+					 l.min);
 	} else {
-		l = ma_lookup_node(mt, node, maple_leaf_64 | bits, index,
-				   l.min);
+		l.entry = ma_lookup_leaf(mt, node, maple_leaf_64 | bits, index,
+					 l.min);
 	}
 
 	if (unlikely(ma_dead_node(node)))
@@ -5900,10 +5994,14 @@ static inline void mas_wr_slot_store(struct ma_wr_state *wr_mas)
 		if (mas->index == wr_mas->r_min) {
 			/* Overwriting the range and a part of the next one */
 			rcu_assign_pointer(slots[offset], wr_mas->entry);
+			/* rcu_assign_pointer() only orders prior stores. */
+			smp_wmb();
 			wr_set_piv(wr_mas, offset, mas->last);
 		} else {
 			/* Overwriting a part of the range and the next one */
 			rcu_assign_pointer(slots[offset + 1], wr_mas->entry);
+			/* Pairs with reader smp_rmb(). */
+			smp_wmb();
 			wr_set_piv(wr_mas, offset, mas->index - 1);
 			mas->offset++; /* Keep mas accurate. */
 		}
@@ -11571,9 +11669,9 @@ static void mas_dfs_postorder(struct ma_state *mas, u64 max)
 
 /* Tree validations */
 static void mt_dump_node(const struct maple_tree *mt, void *entry,
-		unsigned long min, unsigned long max, unsigned int depth,
+		u64 min, u64 max, unsigned int depth,
 		enum mt_dump_format format);
-static void mt_dump_range(unsigned long min, unsigned long max,
+static void mt_dump_range(u64 min, u64 max,
 			  unsigned int depth, enum mt_dump_format format)
 {
 	static const char spaces[] = "                                ";
@@ -11581,19 +11679,25 @@ static void mt_dump_range(unsigned long min, unsigned long max,
 	switch (format) {
 	case mt_dump_hex:
 		if (min == max)
-			pr_info("%.*s%lx: ", depth * 2, spaces, min);
+			pr_info("%.*s%llx: ", depth * 2, spaces,
+				(unsigned long long)min);
 		else
-			pr_info("%.*s%lx-%lx: ", depth * 2, spaces, min, max);
+			pr_info("%.*s%llx-%llx: ", depth * 2, spaces,
+				(unsigned long long)min,
+				(unsigned long long)max);
 		break;
 	case mt_dump_dec:
 		if (min == max)
-			pr_info("%.*s%lu: ", depth * 2, spaces, min);
+			pr_info("%.*s%llu: ", depth * 2, spaces,
+				(unsigned long long)min);
 		else
-			pr_info("%.*s%lu-%lu: ", depth * 2, spaces, min, max);
+			pr_info("%.*s%llu-%llu: ", depth * 2, spaces,
+				(unsigned long long)min,
+				(unsigned long long)max);
 	}
 }
 
-static void mt_dump_entry(void *entry, unsigned long min, unsigned long max,
+static void mt_dump_entry(void *entry, u64 min, u64 max,
 			  unsigned int depth, enum mt_dump_format format)
 {
 	mt_dump_range(min, max, depth, format);
@@ -11609,8 +11713,8 @@ static void mt_dump_entry(void *entry, unsigned long min, unsigned long max,
 		pr_cont(PTR_FMT "\n", entry);
 }
 
-static void mt_dump_marked_entry(void *entry, unsigned long min,
-				 unsigned long max, unsigned int depth,
+static void mt_dump_marked_entry(void *entry, u64 min,
+				 u64 max, unsigned int depth,
 				 const char *marks,
 				 enum mt_dump_format format)
 {
@@ -11629,12 +11733,12 @@ static void mt_dump_marked_entry(void *entry, unsigned long min,
 }
 
 static void mt_dump_range64(const struct maple_tree *mt, void *entry,
-		unsigned long min, unsigned long max, unsigned int depth,
+		u64 min, u64 max, unsigned int depth,
 		enum mt_dump_format format)
 {
 	struct maple_range_64 *node = &mte_to_node(entry)->mr64;
 	bool leaf = mte_is_leaf(entry);
-	unsigned long first = min;
+	u64 first = min;
 	int i;
 
 	pr_cont(" contents: ");
@@ -11651,14 +11755,14 @@ static void mt_dump_range64(const struct maple_tree *mt, void *entry,
 	}
 	pr_cont(PTR_FMT "\n", node->slot[i]);
 	for (i = 0; i < MAPLE_RANGE64_SLOTS; i++) {
-		unsigned long last = max;
+		u64 last = max;
 
 		if (i < (MAPLE_RANGE64_SLOTS - 1)) {
-			if (!node->pivot[i] && i > 0)
+			if (i > 0 && node->pivot[i] == U64_MAX &&
+			    max - min < U64_MAX)
 				break;
 			last = min + node->pivot[i];
-		} else if (!node->slot[i] && max != mt_node_max(mt, entry))
-			break;
+		}
 		if (leaf)
 			mt_dump_entry(mt_slot(mt, node->slot, i),
 					first, last, depth + 1, format);
@@ -11671,12 +11775,14 @@ static void mt_dump_range64(const struct maple_tree *mt, void *entry,
 		if (last > max) {
 			switch (format) {
 			case mt_dump_hex:
-				pr_err("node " PTR_FMT " last (%lx) > max (%lx) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llx) > max (%llx) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 				break;
 			case mt_dump_dec:
-				pr_err("node " PTR_FMT " last (%lu) > max (%lu) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llu) > max (%llu) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 			}
 		}
 		first = last + 1;
@@ -11684,13 +11790,13 @@ static void mt_dump_range64(const struct maple_tree *mt, void *entry,
 }
 
 static void mt_dump_mrange64(const struct maple_tree *mt, void *entry,
-		unsigned long min, unsigned long max, unsigned int depth,
+		u64 min, u64 max, unsigned int depth,
 		enum mt_dump_format format)
 {
 	struct maple_mrange_64 *node = &mte_to_node(entry)->mm64;
 	enum maple_type type = mt_node_type(mt, entry);
 	bool leaf = mte_is_leaf(entry);
-	unsigned long first = min;
+	u64 first = min;
 	char marks[12];
 	int count[MAPLE_MARK_TYPES] = { 0 };
 	int m;
@@ -11699,14 +11805,14 @@ static void mt_dump_mrange64(const struct maple_tree *mt, void *entry,
 	pr_cont(" marks ");
 
 	for (i = 0; i < MAPLE_MRANGE64_SLOTS; i++) {
-		unsigned long last = max;
+		u64 last = max;
 
 		if (i < (MAPLE_MRANGE64_SLOTS - 1)) {
-			if (!node->pivot[i] && i > 0)
+			if (i > 0 && node->pivot[i] == U64_MAX &&
+			    max - min < U64_MAX)
 				break;
 			last = min + node->pivot[i];
-		} else if (!node->slot[i] && max != mt_node_max(mt, entry))
-			break;
+		}
 
 		for (m = 0; m <= MT_MARK_MAX; m++) {
 			if (ma_mark_test(node->mark, type, i, (mt_mark_t)m))
@@ -11742,15 +11848,15 @@ static void mt_dump_mrange64(const struct maple_tree *mt, void *entry,
 	}
 	pr_cont(PTR_FMT "\n", node->slot[i]);
 	for (i = 0; i < MAPLE_MRANGE64_SLOTS; i++) {
-		unsigned long last = max;
+		u64 last = max;
 		void *child;
 
 		if (i < (MAPLE_MRANGE64_SLOTS - 1)) {
-			if (!node->pivot[i] && i > 0)
+			if (i > 0 && node->pivot[i] == U64_MAX &&
+			    max - min < U64_MAX)
 				break;
 			last = min + node->pivot[i];
-		} else if (!node->slot[i] && max != mt_node_max(mt, entry))
-			break;
+		}
 
 		child = mt_slot(mt, node->slot, i);
 		marks[0] = '[';
@@ -11774,14 +11880,16 @@ static void mt_dump_mrange64(const struct maple_tree *mt, void *entry,
 		if (last == max)
 			break;
 		if (last > max) {
-			switch(format) {
+			switch (format) {
 			case mt_dump_hex:
-				pr_err("node " PTR_FMT " last (%lx) > max (%lx) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llx) > max (%llx) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 				break;
 			case mt_dump_dec:
-				pr_err("node " PTR_FMT " last (%lu) > max (%lu) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llu) > max (%llu) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 			}
 		}
 		first = last + 1;
@@ -11789,11 +11897,11 @@ static void mt_dump_mrange64(const struct maple_tree *mt, void *entry,
 }
 
 static void mt_dump_arange64(const struct maple_tree *mt, void *entry,
-	unsigned long min, unsigned long max, unsigned int depth,
+	u64 min, u64 max, unsigned int depth,
 	enum mt_dump_format format)
 {
 	struct maple_arange_64 *node = &mte_to_node(entry)->ma64;
-	unsigned long first = min;
+	u64 first = min;
 	int i;
 
 	pr_cont(" contents: ");
@@ -11820,10 +11928,11 @@ static void mt_dump_arange64(const struct maple_tree *mt, void *entry,
 	}
 	pr_cont(PTR_FMT "\n", node->slot[i]);
 	for (i = 0; i < MAPLE_ARANGE64_SLOTS; i++) {
-		unsigned long last = max;
+		u64 last = max;
 
 		if (i < (MAPLE_ARANGE64_SLOTS - 1)) {
-			if (!node->pivot[i] && i > 0)
+			if (i > 0 && node->pivot[i] == U64_MAX &&
+			    max - min < U64_MAX)
 				break;
 			last = min + node->pivot[i];
 		} else if (!node->slot[i])
@@ -11837,12 +11946,14 @@ static void mt_dump_arange64(const struct maple_tree *mt, void *entry,
 		if (last > max) {
 			switch (format) {
 			case mt_dump_hex:
-				pr_err("node " PTR_FMT " last (%lx) > max (%lx) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llx) > max (%llx) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 				break;
 			case mt_dump_dec:
-				pr_err("node " PTR_FMT " last (%lu) > max (%lu) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llu) > max (%llu) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 			}
 		}
 		first = last + 1;
@@ -11850,12 +11961,12 @@ static void mt_dump_arange64(const struct maple_tree *mt, void *entry,
 }
 
 static void mt_dump_range32(const struct maple_tree *mt, void *entry,
-		unsigned long min, unsigned long max, unsigned int depth,
+		u64 min, u64 max, unsigned int depth,
 		enum mt_dump_format format)
 {
 	struct maple_range_32 *node = &mte_to_node(entry)->mr32;
 	bool leaf = mte_is_leaf(entry);
-	unsigned long first = min;
+	u64 first = min;
 	int i;
 
 	pr_cont(" contents: ");
@@ -11870,14 +11981,13 @@ static void mt_dump_range32(const struct maple_tree *mt, void *entry,
 	}
 	pr_cont(PTR_FMT "\n", node->slot[i]);
 	for (i = 0; i < MAPLE_RANGE32_SLOTS; i++) {
-		unsigned long last = max;
+		u64 last = max;
 
 		if (i < (MAPLE_RANGE32_SLOTS - 1)) {
-			if (!node->pivot[i] && i > 0)
-				break;
 			last = min + node->pivot[i];
-		} else if (!node->slot[i] && max != mt_node_max(mt, entry))
-			break;
+			if (i > 0 && node->pivot[i] == U32_MAX && last != max)
+				break;
+		}
 		if (leaf)
 			mt_dump_entry(mt_slot(mt, node->slot, i),
 					first, last, depth + 1, format);
@@ -11890,12 +12000,14 @@ static void mt_dump_range32(const struct maple_tree *mt, void *entry,
 		if (last > max) {
 			switch (format) {
 			case mt_dump_hex:
-				pr_err("node " PTR_FMT " last (%lx) > max (%lx) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llx) > max (%llx) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 				break;
 			case mt_dump_dec:
-				pr_err("node " PTR_FMT " last (%lu) > max (%lu) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llu) > max (%llu) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 			}
 		}
 		first = last + 1;
@@ -11903,27 +12015,26 @@ static void mt_dump_range32(const struct maple_tree *mt, void *entry,
 }
 
 static void mt_dump_mrange32(const struct maple_tree *mt, void *entry,
-		unsigned long min, unsigned long max, unsigned int depth,
+		u64 min, u64 max, unsigned int depth,
 		enum mt_dump_format format)
 {
 	struct maple_mrange_32 *node = &mte_to_node(entry)->mm32;
 	enum maple_type type = mt_node_type(mt, entry);
 	bool leaf = mte_is_leaf(entry);
-	unsigned long first = min;
+	u64 first = min;
 	int count[MAPLE_MARK_TYPES] = { 0 };
 	int m;
 	int i;
 
 	pr_cont(" marks ");
 	for (i = 0; i < MAPLE_MRANGE32_SLOTS; i++) {
-		unsigned long last = max;
+		u64 last = max;
 
 		if (i < (MAPLE_MRANGE32_SLOTS - 1)) {
-			if (!node->pivot[i] && i > 0)
-				break;
 			last = min + node->pivot[i];
-		} else if (!node->slot[i] && max != mt_node_max(mt, entry))
-			break;
+			if (i > 0 && node->pivot[i] == U32_MAX && last != max)
+				break;
+		}
 
 		for (m = 0; m <= MT_MARK_MAX; m++) {
 			if (ma_mark_test(node->mark, type, i, (mt_mark_t)m))
@@ -11957,15 +12068,14 @@ static void mt_dump_mrange32(const struct maple_tree *mt, void *entry,
 	}
 	pr_cont(PTR_FMT "\n", node->slot[i]);
 	for (i = 0; i < MAPLE_MRANGE32_SLOTS; i++) {
-		unsigned long last = max;
+		u64 last = max;
 		char marks[12];
 
 		if (i < (MAPLE_MRANGE32_SLOTS - 1)) {
-			if (!node->pivot[i] && i > 0)
-				break;
 			last = min + node->pivot[i];
-		} else if (!node->slot[i] && max != mt_node_max(mt, entry))
-			break;
+			if (i > 0 && node->pivot[i] == U32_MAX && last != max)
+				break;
+		}
 
 		marks[0] = '[';
 		for (m = 0; m <= MT_MARK_MAX; m++)
@@ -11992,12 +12102,14 @@ static void mt_dump_mrange32(const struct maple_tree *mt, void *entry,
 		if (last > max) {
 			switch (format) {
 			case mt_dump_hex:
-				pr_err("node " PTR_FMT " last (%lx) > max (%lx) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llx) > max (%llx) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 				break;
 			case mt_dump_dec:
-				pr_err("node " PTR_FMT " last (%lu) > max (%lu) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llu) > max (%llu) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 			}
 		}
 		first = last + 1;
@@ -12005,11 +12117,11 @@ static void mt_dump_mrange32(const struct maple_tree *mt, void *entry,
 }
 
 static void mt_dump_arange32(const struct maple_tree *mt, void *entry,
-	unsigned long min, unsigned long max, unsigned int depth,
+	u64 min, u64 max, unsigned int depth,
 	enum mt_dump_format format)
 {
 	struct maple_arange_32 *node = &mte_to_node(entry)->ma32;
-	unsigned long first = min;
+	u64 first = min;
 	int i;
 
 	pr_cont(" contents: ");
@@ -12034,12 +12146,12 @@ static void mt_dump_arange32(const struct maple_tree *mt, void *entry,
 	}
 	pr_cont(PTR_FMT "\n", node->slot[i]);
 	for (i = 0; i < MAPLE_ARANGE32_SLOTS; i++) {
-		unsigned long last = max;
+		u64 last = max;
 
 		if (i < (MAPLE_ARANGE32_SLOTS - 1)) {
-			if (!node->pivot[i] && i > 0)
-				break;
 			last = min + node->pivot[i];
+			if (i > 0 && node->pivot[i] == U32_MAX && last != max)
+				break;
 		} else if (!node->slot[i])
 			break;
 		if (node->slot[i])
@@ -12051,12 +12163,14 @@ static void mt_dump_arange32(const struct maple_tree *mt, void *entry,
 		if (last > max) {
 			switch (format) {
 			case mt_dump_hex:
-				pr_err("node " PTR_FMT " last (%lx) > max (%lx) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llx) > max (%llx) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 				break;
 			case mt_dump_dec:
-				pr_err("node " PTR_FMT " last (%lu) > max (%lu) at pivot %d!\n",
-					node, last, max, i);
+				pr_err("node " PTR_FMT " last (%llu) > max (%llu) at pivot %d!\n",
+					node, (unsigned long long)last,
+					(unsigned long long)max, i);
 			}
 		}
 		first = last + 1;
@@ -12064,7 +12178,7 @@ static void mt_dump_arange32(const struct maple_tree *mt, void *entry,
 }
 
 static void mt_dump_node(const struct maple_tree *mt, void *entry,
-		unsigned long min, unsigned long max, unsigned int depth,
+		u64 min, u64 max, unsigned int depth,
 		enum mt_dump_format format)
 {
 	struct maple_node *node = mte_to_node(entry);
@@ -12081,13 +12195,13 @@ static void mt_dump_node(const struct maple_tree *mt, void *entry,
 		break;
 	case maple_dense:
 		pr_cont("\n");
-		for (i = 0; i < mt_slots[type] && min + i <= max; i++)
+		for (i = 0; i < mt_slots[type] && i <= max - min; i++)
 			mt_dump_entry(mt_slot(mt, node->dense.slot, i),
 					min + i, min + i, depth + 1, format);
 		break;
 	case maple_mdense:
 		pr_cont("\n");
-		for (i = 0; i < mt_slots[type] && min + i <= max; i++) {
+		for (i = 0; i < mt_slots[type] && i <= max - min; i++) {
 			void *child = mt_slot(mt, node->mdense.slot, i);
 			char marks[12];
 			int m;
@@ -12447,7 +12561,7 @@ static void mas_validate_limits(struct ma_state *mas)
 		if (i < mt_pivots[type]) {
 			u64 piv = ma_delta(mas_mn(mas), type, i);
 
-			if (!piv)
+			if (piv == (node_is_32b(type) ? U32_MAX : U64_MAX))
 				continue;
 
 			pr_err(PTR_FMT "[%u] should not have piv %llu\n",

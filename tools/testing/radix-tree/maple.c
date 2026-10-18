@@ -804,16 +804,16 @@ static inline void mas_node_walk(struct ma_state *mas, struct maple_node *node,
 
 {
 	unsigned char count;
-	unsigned long prev, max, delta;
+	u64 prev, max, delta;
 	unsigned char offset;
-	unsigned long index;
+	u64 index;
 
 	if (unlikely(ma_is_dense(type))) {
 		(*range_max) = (*range_min) = mas->index;
 		if (unlikely(ma_dead_node(node)))
 			return;
 
-		mas->offset = mas->index = mas->min;
+		mas->offset = mas->index - mas->min;
 		return;
 	}
 
@@ -830,14 +830,14 @@ static inline void mas_node_walk(struct ma_state *mas, struct maple_node *node,
 	count = mt_pivots[type];
 	while (++offset < count) {
 		prev = max;
-		/* A zero delta past slot 0 is an unused pivot. */
+		/* An all-ones delta past the node maximum is an unused pivot. */
 		delta = ma_delta(node, type, offset);
-		max = mas->min + delta;
 		if (unlikely(ma_dead_node(node)))
 			return;
 
-		if (unlikely(!delta))
+		if (unlikely(delta >= mas->max - mas->min))
 			goto mas_max;
+		max = mas->min + delta;
 		if (index <= max)
 			goto offset_found;
 	}
@@ -37382,7 +37382,7 @@ static unsigned char get_vacant_height(struct ma_wr_state *wr_mas, void *entry)
 	wr_mas->type = type;
 	wr_mas->sufficient_height = 0;
 	while (!ma_is_leaf(type)) {
-		unsigned long node_min = mas->min, node_max = mas->max;
+		u64 node_min = mas->min, node_max = mas->max;
 
 		mas_node_walk(mas, mte_to_node(mas->node), type, &min, &max);
 		offset = mas->offset;
