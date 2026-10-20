@@ -709,6 +709,39 @@ static bool test_vma_iterator_init(void)
 	return true;
 }
 
+static bool test_vma_iter_area_bounds(void)
+{
+	struct mm_struct mm = {};
+	struct vma_iterator vmi;
+
+	vma_iter_init(&vmi, &mm, 0);
+
+	ASSERT_EQ(vma_iter_area_lowest(&vmi, 0, 0, PAGE_SIZE), -EINVAL);
+	ASSERT_EQ(vma_iter_area_lowest(&vmi, 0, PAGE_SIZE - 1, PAGE_SIZE),
+		  -EINVAL);
+	ASSERT_EQ(vma_iter_area_lowest(&vmi, ULONG_MAX, ULONG_MAX, PAGE_SIZE),
+		  -EINVAL);
+
+	vma_iter_reset(&vmi);
+	ASSERT_EQ(vma_iter_area_highest(&vmi, 0, 0, PAGE_SIZE), -EINVAL);
+	ASSERT_EQ(vma_iter_area_highest(&vmi, 0, PAGE_SIZE - 1, PAGE_SIZE),
+		  -EINVAL);
+	ASSERT_EQ(vma_iter_area_highest(&vmi, ULONG_MAX, ULONG_MAX, PAGE_SIZE),
+		  -EINVAL);
+
+	vma_iter_reset(&vmi);
+	ASSERT_EQ(vma_iter_area_lowest(&vmi, 0, PAGE_SIZE, PAGE_SIZE), 0);
+	ASSERT_EQ(vma_iter_addr(&vmi), 0);
+	ASSERT_EQ(vma_iter_end(&vmi), PAGE_SIZE);
+
+	vma_iter_reset(&vmi);
+	ASSERT_EQ(vma_iter_area_highest(&vmi, 0, PAGE_SIZE, PAGE_SIZE), 0);
+	ASSERT_EQ(vma_iter_addr(&vmi), 0);
+	ASSERT_EQ(vma_iter_end(&vmi), PAGE_SIZE);
+
+	return true;
+}
+
 static void run_vma_tests(int *num_tests, int *num_fail)
 {
 	TEST(copy_vma);
@@ -726,4 +759,5 @@ static void run_vma_tests(int *num_tests, int *num_fail)
 	TEST(append_vma_flags);
 	TEST(vma_flags_count);
 	TEST(vma_iterator_init);
+	TEST(vma_iter_area_bounds);
 }
