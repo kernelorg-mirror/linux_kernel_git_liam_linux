@@ -35049,6 +35049,100 @@ static noinline void run_check_rcu_slot_store(struct maple_tree *mt)
 	mt_validate(mt);
 }
 
+static void *rcu_slot_store_pivot_reader(void *ptr)
+{
+	struct rcu_test_struct3 *test = ptr;
+	void *e;
+
+	rcu_register_thread();
+	while (!READ_ONCE(test->stop)) {
+		MA_STATE(mas, test->mt, 10, 10);
+
+		rcu_read_lock();
+		e = mas_walk(&mas);
+		RCU_MT_BUG_ON(test, mas.index > 10 || mas.last < 10 ||
+				    mas.index > mas.last ||
+				    (e != xa_mk_value(0x11) &&
+				     e != xa_mk_value(0x22)));
+
+		mas_set(&mas, 12);
+		e = mas_walk(&mas);
+		RCU_MT_BUG_ON(test, mas.index > 12 || mas.last < 12 ||
+				    mas.index > mas.last ||
+				    (e != xa_mk_value(0x11) &&
+				     e != xa_mk_value(0x22)));
+		rcu_read_unlock();
+
+		e = mtree_load(test->mt, 10);
+		RCU_MT_BUG_ON(test, e != xa_mk_value(0x11) &&
+				    e != xa_mk_value(0x22));
+		e = mtree_load(test->mt, 12);
+		RCU_MT_BUG_ON(test, e != xa_mk_value(0x11) &&
+				    e != xa_mk_value(0x22));
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static noinline void run_check_rcu_slot_store_pivots(struct maple_tree *mt)
+{
+	pthread_t readers[4];
+	struct rcu_test_struct3 test = { .stop = false, .mt = mt };
+	bool saw_slot_store = false;
+	int i;
+
+	mt_init_flags(mt, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
+	MT_BUG_ON(mt, mtree_store_range(mt, 0, 10, xa_mk_value(0x11),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range(mt, 11, 20, xa_mk_value(0x22),
+					GFP_KERNEL));
+	for (i = 0; i < 8; i++)
+		MT_BUG_ON(mt, mtree_store_range(mt, 30 + i * 10,
+						30 + i * 10 + 4,
+						xa_mk_value(0x100 + i),
+						GFP_KERNEL));
+
+	mt_set_in_rcu(mt);
+	MT_BUG_ON(mt, !mt_in_rcu(mt));
+
+	for (i = 0; i < ARRAY_SIZE(readers); i++) {
+		if (pthread_create(&readers[i], NULL,
+				   rcu_slot_store_pivot_reader, &test)) {
+			perror("creating reader thread");
+			exit(1);
+		}
+	}
+
+	for (i = 0; i < 100000 && !READ_ONCE(test.stop); i++) {
+		MA_STATE(mas, mt, 0, 0);
+		unsigned int t = i & 1;
+
+		mas_set_range(&mas, t ? 0 : 6, t ? 15 : 20);
+		mas_lock(&mas);
+		mas_store_gfp(&mas, t ? xa_mk_value(0x11) : xa_mk_value(0x22),
+			      GFP_KERNEL);
+		if (mas.store_type == wr_slot_store)
+			saw_slot_store = true;
+		mas_unlock(&mas);
+	}
+
+	WRITE_ONCE(test.stop, true);
+	for (i = 0; i < ARRAY_SIZE(readers); i++)
+		pthread_join(readers[i], NULL);
+
+	MT_BUG_ON(mt, !saw_slot_store);
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
+static noinline void check_rcu_slot_stores(void)
+{
+	struct maple_tree slot_mt;
+
+	run_check_rcu_slot_store_pivots(&slot_mt);
+}
+
 static noinline
 void run_check_rcu_slowread(struct maple_tree *mt, struct rcu_test_struct *vals)
 {
@@ -35346,6 +35440,7 @@ static noinline void __init check_rcu_threaded(struct maple_tree *mt)
 	vals.seen_both = 0;
 
 	run_check_rcu_slowread(mt, &vals);
+	check_rcu_slot_stores();
 	rcu_unregister_thread();
 }
 /* End of RCU stress testing */
