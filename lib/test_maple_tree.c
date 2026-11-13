@@ -4583,6 +4583,23 @@ static noinline void __init check_u64_api(struct maple_tree *mt)
 	mt_validate(mt);
 	mtree_destroy(mt);
 
+	/* Full-tree inserts on a non-empty height-1 tree must return -EEXIST. */
+	mt_init_flags(mt, 0);
+	MT_BUG_ON(mt, mtree_insert_range(mt, 5, 10, xa_mk_value(1),
+					 GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_insert_range(mt, 0, U32_MAX, xa_mk_value(2),
+					 GFP_KERNEL) != -EEXIST);
+	MT_BUG_ON(mt, mtree_load(mt, 5) != xa_mk_value(1));
+	mtree_destroy(mt);
+
+	mt_init_flags(mt, 0);
+	MT_BUG_ON(mt, mtree_insert_range_u64(mt, base, base + 5, xa_mk_value(1),
+					     GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_insert_range_u64(mt, 0, U64_MAX, xa_mk_value(2),
+					     GFP_KERNEL) != -EEXIST);
+	MT_BUG_ON(mt, mtree_load_u64(mt, base) != xa_mk_value(1));
+	mtree_destroy(mt);
+
 	mt_init_flags(mt, MT_FLAGS_MARKS);
 	MT_BUG_ON(mt, mtree_store_u64(mt, base + 3, xa_mk_value(8), GFP_KERNEL));
 	mtree_set_mark_u64(mt, base + 3, MT_MARK_2);
