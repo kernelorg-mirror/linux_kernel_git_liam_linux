@@ -40114,6 +40114,43 @@ static noinline void __init check_dense_marks(struct maple_tree *mt,
 	mtree_destroy(mt);
 }
 
+static noinline void __init check_rev_gap_bounds(struct maple_tree *mt)
+{
+	MA_STATE(mas, mt, 10, 10);
+	int i;
+
+	/* Dense reverse gap offset must not wrap u8. */
+	mt_init_flags(mt, 0);
+	for (i = 0; i < 40; i++)
+		MT_BUG_ON(mt, mtree_store(mt, i, xa_mk_value(i + 1), GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range(mt, 40, 300, xa_mk_value(99),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, !mtree_erase(mt, 5));
+	mas_lock(&mas);
+	MT_BUG_ON(mt, mas_walk(&mas) != xa_mk_value(11));
+	MT_BUG_ON(mt, mas_empty_area_rev(&mas, 256, 300, 1) != -EBUSY);
+	mas_unlock(&mas);
+	mtree_destroy(mt);
+
+	/* Range reverse gap scan must not underflow offset 0. */
+	mt_init_flags(mt, MT_FLAGS_ALLOC_RANGE);
+	for (i = 0; i < 60; i++)
+		MT_BUG_ON(mt, mtree_store_range(mt, i * 10, i * 10 + 4,
+						xa_mk_value(i + 1),
+						GFP_KERNEL));
+	mas_set(&mas, 500);
+	mas_lock(&mas);
+	mas_walk(&mas);
+	while (mas.min < 100 || mas.offset != 2) {
+		if (!mas_find(&mas, U64_MAX))
+			break;
+	}
+	MT_BUG_ON(mt, mas_empty_area_rev(&mas, 0, 10, 1) != 0);
+	MT_BUG_ON(mt, mas.index != 9 || mas.last != 9);
+	mas_unlock(&mas);
+	mtree_destroy(mt);
+}
+
 static noinline void __init
 check_underflow_overflow_single_index(struct maple_tree *mt)
 {
@@ -40239,6 +40276,7 @@ void farmer_tests(void)
 	check_dense_merge(&tree, MT_FLAGS_USE_RCU);
 	check_dense_merge(&tree, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
 	check_dense_merge(&tree, MT_FLAGS_MARKS | MT_FLAGS_USE_RCU);
+	check_rev_gap_bounds(&tree);
 
 	mt_init_flags(&tree, 0);
 	check_dfs_preorder(&tree);
