@@ -38194,6 +38194,74 @@ static void check_span_wide_arange(struct maple_tree *mt, unsigned int flags)
 	mtree_destroy(mt);
 }
 
+/*
+ * Promote a born-32 tree to 64-bit while an RCU reader sits on an adopted
+ * non-rightmost leaf, then ascend and iterate past U32_MAX.
+ */
+static void check_born32_rewalk_promote(struct maple_tree *mt,
+					unsigned int flags)
+{
+	u64 seam = (u64)U32_MAX + 1;
+	unsigned int counts[] = { 40, 300 };
+	unsigned int c;
+
+	rcu_register_thread();
+	for (c = 0; c < ARRAY_SIZE(counts); c++) {
+		MA_STATE(mas, mt, 0, 0);
+		MA_STATE(mmas, mt, 0, 0);
+		unsigned int n = counts[c];
+		unsigned int seen = 0;
+		bool saw_hi = false;
+		void *e;
+		u64 i;
+
+		mt_init_flags(mt, flags);
+		for (i = 0; i < n; i++)
+			MT_BUG_ON(mt, mtree_store_range_u64(mt, i * 10,
+							    i * 10 + 5,
+							    xa_mk_value(i + 1),
+							    GFP_KERNEL));
+		if (flags & MT_FLAGS_MARKS)
+			MT_BUG_ON(mt, mtree_set_mark_u64(mt, 0, MT_MARK_0));
+
+		rcu_read_lock();
+		MT_BUG_ON(mt, mas_walk(&mas) != xa_mk_value(1));
+		MT_BUG_ON(mt, mas.root_64b);
+		if (flags & MT_FLAGS_MARKS) {
+			MT_BUG_ON(mt, mas_walk(&mmas) != xa_mk_value(1));
+			MT_BUG_ON(mt, mmas.root_64b);
+		}
+
+		/* Promote root to 64-bit while leaving leftmost leaf adopted. */
+		MT_BUG_ON(mt, mtree_store_range_u64(mt, seam + 100, seam + 200,
+						    xa_mk_value(999),
+						    GFP_KERNEL));
+		if (flags & MT_FLAGS_MARKS)
+			MT_BUG_ON(mt, mtree_set_mark_u64(mt, seam + 100,
+							 MT_MARK_0));
+
+		for (e = xa_mk_value(1); e; e = mas_next(&mas, U64_MAX)) {
+			if (e == xa_mk_value(999)) {
+				MT_BUG_ON(mt, mas.index != seam + 100 ||
+					  mas.last != seam + 200);
+				saw_hi = true;
+			} else {
+				seen++;
+			}
+		}
+		MT_BUG_ON(mt, seen != n || !saw_hi || !mas.root_64b);
+
+		if (flags & MT_FLAGS_MARKS) {
+			e = mas_find_marked(&mmas, U64_MAX, MT_MARK_0);
+			MT_BUG_ON(mt, e != xa_mk_value(999) || !mmas.root_64b);
+		}
+		rcu_read_unlock();
+		mtree_destroy(mt);
+		rcu_barrier();
+	}
+	rcu_unregister_thread();
+}
+
 static char *capture_mt_dump(struct maple_tree *mt, enum mt_dump_format fmt)
 {
 	FILE *f = tmpfile();
@@ -38378,6 +38446,8 @@ static void check_born32(struct maple_tree *mt)
 		check_born32_dense_collapse(mt, flags[i]);
 		check_born32_dense_promote(mt, flags[i]);
 		check_born32_dense_seam_overflow(mt, flags[i]);
+		if (flags[i] & MT_FLAGS_USE_RCU)
+			check_born32_rewalk_promote(mt, flags[i]);
 		if (flags[i] & MT_FLAGS_ALLOC_RANGE)
 			check_span_wide_arange(mt, flags[i]);
 		check_walk_and_dump_helpers(mt, flags[i]);
