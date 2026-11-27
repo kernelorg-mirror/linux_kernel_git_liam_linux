@@ -288,7 +288,8 @@ __nouveau_uvma_region_insert(struct nouveau_uvmm *uvmm,
 	if (unlikely(mas_walk(&mas)))
 		return -EEXIST;
 
-	if (unlikely(mas.last < last))
+	if (unlikely(mas_is_active(&mas) && mas.last < last &&
+		     mas.last < mas_tree_max(&mas)))
 		return -EEXIST;
 
 	mas.index = addr;
@@ -2000,7 +2001,7 @@ nouveau_uvmm_fini(struct nouveau_uvmm *uvmm)
 		nouveau_uvma_free(uvma);
 	}
 
-	mas_for_each(&mas, reg, ULONG_MAX) {
+	mas_for_each(&mas, reg, U64_MAX) {
 		mas_erase(&mas);
 		nouveau_uvma_region_sparse_unref(reg);
 		nouveau_uvma_region_put(reg);
