@@ -678,6 +678,14 @@ static u64 mf_ceiling(void)
 	return ceiling;
 }
 
+/* Trailing NULL extends born-32 ceiling to ULONG_MAX on 64-bit. */
+static u64 mf_trailing_last(struct ma_state *mas)
+{
+	u64 top = mas_tree_max(mas);
+
+	return top > ULONG_MAX ? top : ULONG_MAX;
+}
+
 static u64 mf_probe(u64 ceiling)
 {
 	u64 a = mf_addr();
@@ -717,14 +725,14 @@ static void mf_expect_gap(const char *what, struct ma_state *mas, u64 idx)
 
 	if (mas_is_active(mas)) {
 		if (gl == U64_MAX)
-			gl = mas_tree_max(mas);
+			gl = mf_trailing_last(mas);
 	} else {
 		u64 ceiling = mf_ceiling();
 
 		/* Above the ceiling only the gap from the ceiling up is seen. */
 		if (idx > ceiling)
 			gs = ceiling + 1;
-		gl = ULONG_MAX;
+		gl = mas_none_last(idx);
 	}
 	mf_expect_range(what, mas, gs, gl);
 }
@@ -1405,8 +1413,8 @@ static void mf_check_forward(struct maple_tree *mt)
 				(unsigned long long)pos);
 
 		if (!want && want_last == U64_MAX) {
-			u64 limit = mas_is_active(&mas) ? mas_tree_max(&mas) :
-							  ULONG_MAX;
+			u64 limit = mas_is_active(&mas) ?
+				    mf_trailing_last(&mas) : ULONG_MAX;
 
 			if (mas.last != limit)
 				mf_fail("forward walk: trailing gap ends %llx want %llx",
@@ -1432,7 +1440,7 @@ static void mf_check_forward(struct maple_tree *mt)
 		if (!mas_is_active(&mas)) {
 			/* Only the gap after a root pointer ends this way. */
 			if (i < mf.n || mas.index != pos ||
-			    mas.last != ULONG_MAX)
+			    mas.last != U64_MAX)
 				mf_fail("forward walk: tree ended at %llx",
 					(unsigned long long)pos);
 			break;
@@ -1462,7 +1470,7 @@ static void mf_check_reverse(struct maple_tree *mt)
 	entry = mas_walk(&mas);
 	for (;;) {
 		struct mf_vma *want;
-		u64 want_start;
+		u64 want_start, want_last;
 
 		if (i && mf.v[i - 1].last >= pos) {
 			want = mf.v[i - 1].vma;
@@ -1472,13 +1480,14 @@ static void mf_check_reverse(struct maple_tree *mt)
 			want = NULL;
 			want_start = i ? mf.v[i - 1].last + 1 : 0;
 		}
+		want_last = (!want && pos == top) ? mf_trailing_last(&mas) : pos;
 		mf_expect("reverse walk", entry, want);
-		if (mas.index != want_start || mas.last != pos)
+		if (mas.index != want_start || mas.last != want_last)
 			mf_fail("reverse walk: range %llx-%llx want %llx-%llx",
 				(unsigned long long)mas.index,
 				(unsigned long long)mas.last,
 				(unsigned long long)want_start,
-				(unsigned long long)pos);
+				(unsigned long long)want_last);
 		if (!want_start)
 			break;
 		pos = want_start - 1;
@@ -1889,7 +1898,8 @@ static void op_ranges(void)
 			want_last = (i < mf.n) ? mf.v[i].start - 1 : U64_MAX;
 			if (want_last == U64_MAX)
 				want_last = mas_is_active(&mas) ?
-					    mas_tree_max(&mas) : ULONG_MAX;
+					    mf_trailing_last(&mas) :
+					    mas_none_last(a);
 		}
 		mf_expect("ranges", entry, want);
 		mf_expect_range("ranges", &mas, pos, want_last);

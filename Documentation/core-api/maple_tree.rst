@@ -38,17 +38,18 @@ them back by calling xa_to_value().  If the user needs to use a reserved
 value, then the user can convert the value when using the
 :ref:`maple-tree-advanced-api`, but are blocked by the normal API.
 
-Until an entry is stored above ``U32_MAX`` the tree ends there on any host:
-searching within it may return ``U32_MAX`` as the end of the last range, and
-mas_find() or mas_next() from above ``U32_MAX`` overflows with mas->last set to
-``ULONG_MAX``.  Stores can still go anywhere up to ``U64_MAX``
-through the ``_u64`` variants and the advanced API, and the tree then ends at
-``U64_MAX``.  On a 32-bit host ``ULONG_MAX`` is ``U32_MAX``, and it is the
-user's responsibility to use the indexes above ``U32_MAX``: the ``unsigned
-long`` calls cannot reach them, and a search that ends at ``U32_MAX`` does not
-mean nothing can be stored above it.  Once something is stored there, mas->last
-may be above ``ULONG_MAX`` even after a search limited to ``ULONG_MAX``; the gap
-below an entry at ``U64_MAX`` ends at ``U64_MAX - 1``.
+Until an entry is stored above ``U32_MAX`` the tree uses 32-bit nodes on any
+host: a trailing ``NULL`` range extends to ``ULONG_MAX`` (``U64_MAX`` on 64-bit
+hosts, ``U32_MAX`` on 32-bit hosts), and mas_find() or mas_next() from above
+``U32_MAX`` overflows with mas->last set to ``U64_MAX``.  Stores can still go
+anywhere up to ``U64_MAX`` through the ``_u64`` variants and the advanced API,
+and the tree then ends at ``U64_MAX``.  On a 32-bit host ``ULONG_MAX`` is
+``U32_MAX``, and it is the user's responsibility to use the indexes above
+``U32_MAX``: the ``unsigned long`` calls cannot reach them, and a search that
+ends at ``U32_MAX`` does not mean nothing can be stored above it.  Once
+something is stored there, mas->last may be above ``ULONG_MAX`` even after a
+search limited to ``ULONG_MAX``; the gap below an entry at ``U64_MAX`` ends at
+``U64_MAX - 1``.
 
 The Maple Tree can also be configured to support searching for a gap of a given
 size (or larger).

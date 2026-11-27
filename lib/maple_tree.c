@@ -7006,6 +7006,18 @@ static inline u64 mas_none_last(u64 limit)
 }
 
 /*
+ * mas_extend_trailing_null() - Extend trailing NULL mas->last to ULONG_MAX on
+ * 64-bit hosts when a born-32 tree ends at U32_MAX.
+ */
+static inline void mas_extend_trailing_null(struct ma_state *mas)
+{
+#ifdef CONFIG_64BIT
+	if (!mas->root_64b && mas->last == U32_MAX)
+		mas->last = ULONG_MAX;
+#endif
+}
+
+/*
  * mas_next_no_node() - Finish a next walk that restarted into a tree without
  * nodes.
  * @mas: The inactive maple state (ma_none or ma_root)
@@ -7278,8 +7290,11 @@ dead:
 
 	if (mas_prev_rewalk_ceiling(mas, min, &entry)) {
 		if (mas_is_active(mas)) {
-			if (entry || empty)
+			if (entry || empty) {
+				if (!entry)
+					mas_extend_trailing_null(mas);
 				return entry;
+			}
 			save_point = mas->index;
 			goto retry;
 		}
@@ -7496,6 +7511,8 @@ skip:
 		}
 	}
 
+	if (!entry)
+		mas_extend_trailing_null(mas);
 	return entry;
 
 dead:
@@ -7765,6 +7782,8 @@ retry:
 		mas->index = 1;
 		mas->status = ma_none;
 		return NULL;
+	} else if (!entry && mas_is_active(mas)) {
+		mas_extend_trailing_null(mas);
 	}
 
 	return entry;

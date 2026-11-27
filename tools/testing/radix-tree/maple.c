@@ -362,7 +362,7 @@ static unsigned long __maybe_unused find_value_ending_node(struct maple_tree *mt
 		} else {
 			entry = mas_next_range(mas, ULONG_MAX);
 		}
-	} while (mas->last != mas_tree_max(mas));
+	} while (mas->last < mas_tree_max(mas));
 
 	return 0;
 }
@@ -396,7 +396,7 @@ static unsigned long __maybe_unused find_full_node_boundary(struct maple_tree *m
 		} else {
 			entry = mas_next_range(mas, ULONG_MAX);
 		}
-	} while (mas->last != mas_tree_max(mas));
+	} while (mas->last < mas_tree_max(mas));
 
 	return 0;
 }
@@ -36538,6 +36538,45 @@ static void check_born32_above(struct maple_tree *mt, unsigned int flags)
 	MT_BUG_ON(mt, mas_find(&mas, U64_MAX) != NULL);
 	MT_BUG_ON(mt, mas_prev(&mas, 0) != xa_mk_value(1999));
 	mas_unlock(&mas);
+	mt_validate(mt);
+	mtree_destroy(mt);
+
+	/* Born-32 trailing NULL extends to ULONG_MAX; Nouveau insert straddles 4G. */
+	mt_init_flags(mt, flags);
+	mas_lock(&mas);
+	mas_set(&mas, 11);
+	MT_BUG_ON(mt, !!mas_walk(&mas));
+	MT_BUG_ON(mt, mas_is_active(&mas) && mas.last < hi + 10 &&
+		  mas.last < mas_tree_max(&mas));
+	mas_unlock(&mas);
+
+	MT_BUG_ON(mt, mtree_store_range(mt, 5, 10, a, GFP_KERNEL));
+	mas_lock(&mas);
+	mas_set(&mas, 11);
+	MT_BUG_ON(mt, !!mas_walk(&mas));
+	MT_BUG_ON(mt, !mas_is_active(&mas));
+	MT_BUG_ON(mt, mas.index != 11 || mas.last != ULONG_MAX);
+	MT_BUG_ON(mt, mas_prev_range(&mas, 0) != a);
+	MT_BUG_ON(mt, mas.index != 5 || mas.last != 10);
+	MT_BUG_ON(mt, !!mas_next_range(&mas, U64_MAX));
+	MT_BUG_ON(mt, mas_is_overflow(&mas));
+	MT_BUG_ON(mt, mas.index != 11 || mas.last != ULONG_MAX);
+	MT_BUG_ON(mt, !!mas_next_range(&mas, U64_MAX));
+	MT_BUG_ON(mt, !mas_is_overflow(&mas));
+
+	mas_set(&mas, 11);
+	MT_BUG_ON(mt, !!mas_walk(&mas));
+	MT_BUG_ON(mt, mas_is_active(&mas) && mas.last < hi + 10 &&
+		  mas.last < mas_tree_max(&mas));
+	mas.index = 11;
+	mas.last = hi + 10;
+	MT_BUG_ON(mt, mas_store_gfp(&mas, b, GFP_KERNEL));
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, !!mas_walk(&mas));
+	MT_BUG_ON(mt, !(mas_is_active(&mas) && mas.last < hi + 10 &&
+			mas.last < mas_tree_max(&mas)));
+	mas_unlock(&mas);
+	MT_BUG_ON(mt, mtree_load_u64(mt, hi + 10) != b);
 	mt_validate(mt);
 	mtree_destroy(mt);
 
