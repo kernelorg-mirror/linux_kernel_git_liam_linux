@@ -2115,7 +2115,10 @@ static bool mf_directed_spanning(void)
 {
 	u64 ceiling = mf_ceiling();
 	u64 cs = 0, cl = 0, ns = 0, nl = 0;
-	unsigned int seen = 0;
+	u64 cs2 = 0, ns2 = 0, nl2 = 0;
+	u64 ps = 0, pl = 0, s1 = 0;
+	bool have_prev = false, have_s1 = false;
+	unsigned int seen3 = 0, seen2 = 0;
 	void *entry;
 	MA_STATE(mas, &mf.mt, 0, 0);
 
@@ -2123,7 +2126,6 @@ static bool mf_directed_spanning(void)
 	mtree_lock(&mf.mt);
 	mas_set(&mas, 0);
 	entry = mas_walk(&mas);
-	/* Pick, at random, a range ending its leaf and the range after it. */
 	while (mas_is_active(&mas) && mas.last < ceiling) {
 		u64 s = mas.index, l = mas.last;
 		bool edge = mas.offset == mas.end &&
@@ -2132,21 +2134,45 @@ static bool mf_directed_spanning(void)
 		entry = mas_next_range(&mas, U64_MAX);
 		if (!mas_is_active(&mas))
 			break;
-		if (edge && !mf_rand_below(++seen)) {
-			cs = s;
-			cl = l;
-			ns = mas.index;
-			nl = mas.last;
+		if (!have_s1) {
+			s1 = mas.index;
+			have_s1 = true;
+		}
+		if (edge) {
+			if (have_prev && !mf_rand_below(++seen3)) {
+				cs = ps;
+				cl = pl;
+				ns = mas.index;
+				nl = mas.last;
+			}
+			if (!mf_rand_below(++seen2)) {
+				cs2 = s;
+				ns2 = mas.index;
+				nl2 = mas.last;
+			}
+			ps = s;
+			pl = l;
+			have_prev = true;
 		}
 	}
 	(void)entry;
 
-	if (seen) {
-		u64 start = (cl - cs + 1 > mf.unit) ? cl - mf.unit + 1 : cs;
-		u64 last = (nl - ns + 1 > mf.unit) ? ns + mf.unit - 1 : nl;
+	if (seen3 || seen2) {
+		u64 start, last;
 		struct mf_vma *vma = mf_vma_new();
 		enum store_type type;
 		int ret;
+
+		if (seen3) {
+			start = (cl - cs + 1 > mf.unit) ? cl - mf.unit + 1 : cs;
+			last = (nl - ns + 1 > mf.unit) ? ns + mf.unit - 1 : nl;
+		} else {
+			start = have_s1 ? s1 : cs2;
+			last = ceiling < mf.top ? ceiling : mf.top;
+			if (last < ns2)
+				last = (nl2 - ns2 + 1 > mf.unit) ?
+				       ns2 + mf.unit - 1 : nl2;
+		}
 
 		mas_set(&mas, start);
 		mas_walk(&mas);

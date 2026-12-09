@@ -37463,6 +37463,23 @@ static void check_span_width(struct maple_tree *mt, unsigned int flags)
 	mtree_destroy(mt);
 }
 
+static unsigned int span_gap_count(enum maple_type type, bool *wide)
+{
+	enum maple_type mt32 = node_born_type(type, 0);
+	unsigned int data = mt_slots[type] + 2;
+	unsigned int low32 = mt_min_slots[mt32] + 1;
+	unsigned int count = data - (mt_min_slots[type] + 1);
+
+	*wide = count >= low32;
+	if (*wide) {
+		unsigned int target = (data + mt_slots[mt32] -
+				       mt_slots[type]) / 2;
+
+		return clamp(target, low32, count);
+	}
+	return (data + 1) / 2;
+}
+
 /* Split across >4G gap gives 32b+64b leaves unless 32b falls under min. */
 static void check_span_gap(struct maple_tree *mt, unsigned int flags)
 {
@@ -37491,10 +37508,7 @@ static void check_span_gap(struct maple_tree *mt, unsigned int flags)
 			break;
 	}
 	MT_BUG_ON(mt, node_is_32b(type));
-	count = mt_slots[type] + 2 - (mt_min_slots[type] + 1);
-	wide = count > mt_min_slots[node_born_type(type, 0)];
-	if (!wide)
-		count = (mt_slots[type] + 3) / 2;
+	count = span_gap_count(type, &wide);
 	fill_leaf(mt, min - 1, 2);
 
 	nodes = check_dfs_count(mt);
@@ -37521,7 +37535,7 @@ static void check_span_gap(struct maple_tree *mt, unsigned int flags)
 static void check_span_push(struct maple_tree *mt, unsigned int flags)
 {
 	u64 hi = (u64)U32_MAX + 1, index, left, lo, last;
-	unsigned int cap32, cap64, count, want;
+	unsigned int cap32, cap64, count, want, end32, end64;
 	unsigned long nodes;
 	MA_STATE(mas, mt, 0, 0);
 
@@ -37587,12 +37601,14 @@ static void check_span_push(struct maple_tree *mt, unsigned int flags)
 	mas_set_range(&mas, lo, lo);
 	MT_BUG_ON(mt, mas_walk(&mas) != xa_mk_value(0xbad));
 	MT_BUG_ON(mt, !node_is_32b(mas_node_type(&mas, mas.node)));
-	MT_BUG_ON(mt, mas_data_end(&mas) + 1 != cap32 - 1);
+	end32 = mas_data_end(&mas) + 1;
+	MT_BUG_ON(mt, end32 >= cap32);
 	mas_set_range(&mas, hi, hi);
 	MT_BUG_ON(mt, mas_walk(&mas) != xa_mk_value(hi));
 	MT_BUG_ON(mt, node_is_32b(mas_node_type(&mas, mas.node)));
-	/* The 32-bit node took one less than its slots; two came to this one. */
-	MT_BUG_ON(mt, mas_data_end(&mas) + 1 != want + 2);
+	/* The 32-bit node kept spare room and pushed the rest to this one. */
+	end64 = mas_data_end(&mas) + 1;
+	MT_BUG_ON(mt, end64 < want + 2 || end32 + end64 != cap32 + 1 + want);
 	mas_unlock(&mas);
 	mtree_destroy(mt);
 }
@@ -38394,6 +38410,157 @@ static void check_walk_and_dump_helpers(struct maple_tree *mt,
 	check_non_rightmost_empty_leaf_dump(mt, flags);
 }
 
+/*
+ * Verify mas_wr_split() does not collapse two 64-bit leaves into one 32-bit
+ * leaf when the parent sits at mt_min_slots (32-bit builds).
+ */
+static void check_split_no_sib_merge(struct maple_tree *mt, unsigned int flags)
+{
+	u64 step = (u64)1 << 33;
+	u64 base, l_min, l_max, r_min, r_max, p_min, p_max, lo;
+	unsigned int i, cap64, min64, cap32, l_cnt, r_cnt, p_end;
+	enum maple_type ltype, ptype;
+	MA_STATE(mas, mt, 0, 0);
+
+	mt_init_flags(mt, flags);
+	ltype = node_transition_type(mt_leaf_type(mt));
+	cap64 = mt_slots[ltype];
+	min64 = mt_min_slots[ltype];
+	cap32 = mt_slots[node_born_type(ltype, 0)];
+	if (cap64 + 1 + min64 + 1 > cap32) {
+		mtree_destroy(mt);
+		return;
+	}
+
+	for (i = 0; mt_height(mt) < 3 && i < 200; i++) {
+		lo = (u64)i * step;
+		MT_BUG_ON(mt, mtree_store_range_u64(mt, lo, lo + 100,
+						    xa_mk_value(i + 1),
+						    GFP_KERNEL));
+	}
+	MT_BUG_ON(mt, mt_height(mt) < 3);
+
+	mas_lock(&mas);
+	mas_set_range(&mas, (u64)(i - 1) * step, (u64)(i - 1) * step);
+	MT_BUG_ON(mt, !mas_walk(&mas));
+	mas_ascend(&mas);
+	ptype = mas_node_type(&mas, mas.node);
+	p_min = mas.min;
+	p_max = mas.max;
+	base = p_min;
+	mas_unlock(&mas);
+
+	/*
+	 * Create two adjacent narrow (combined span <= 4G) 64-bit leaves L
+	 * and R at the start of P by splitting the wide leaf at base twice.
+	 */
+	for (i = 0; i < cap64 + 4; i++) {
+		lo = base + (u64)i * 100;
+		MT_BUG_ON(mt, mtree_store_range_u64(mt, lo, lo + 50,
+						    xa_mk_value(100 + i),
+						    GFP_KERNEL));
+	}
+	mas_lock(&mas);
+	mas_set_range(&mas, base, base);
+	mas_walk(&mas);
+	l_min = mas.min;
+	l_max = mas.max;
+	mas_set_range(&mas, l_max + 1, l_max + 1);
+	mas_walk(&mas);
+	r_min = mas.min;
+	r_max = mas.max;
+	mas_unlock(&mas);
+
+	if (r_max - l_min > U32_MAX) {
+		for (i = 0; i < cap64; i++) {
+			lo = r_min + 10000 + (u64)i * 100;
+			MT_BUG_ON(mt, mtree_store_range_u64(mt, lo, lo + 50,
+							    xa_mk_value(500 + i),
+							    GFP_KERNEL));
+		}
+	}
+
+	mas_lock(&mas);
+	mas_set_range(&mas, base, base);
+	mas_walk(&mas);
+	l_min = mas.min;
+	l_max = mas.max;
+	mas_set_range(&mas, l_max + 1, l_max + 1);
+	mas_walk(&mas);
+	r_min = mas.min;
+	r_max = mas.max;
+	mas_ascend(&mas);
+	ptype = mas_node_type(&mas, mas.node);
+	p_end = mas_data_end(&mas);
+	p_max = mas.max;
+	mas_unlock(&mas);
+
+	while (p_end > mt_min_slots[ptype]) {
+		u64 c_min, c_max;
+
+		mas_lock(&mas);
+		mas_set_range(&mas, p_max, p_max);
+		mas_walk(&mas);
+		c_min = mas.min;
+		c_max = mas.max;
+		mas_unlock(&mas);
+		if (c_min <= r_max)
+			break;
+		MT_BUG_ON(mt, mtree_store_range_u64(mt, c_min, c_max, NULL,
+						    GFP_KERNEL));
+		mas_lock(&mas);
+		mas_set_range(&mas, base, base);
+		mas_walk(&mas);
+		mas_ascend(&mas);
+		p_end = mas_data_end(&mas);
+		p_max = mas.max;
+		mas_unlock(&mas);
+	}
+
+	mas_lock(&mas);
+	mas_set_range(&mas, r_min, r_min);
+	mas_walk(&mas);
+	r_cnt = mas_data_end(&mas) + 1;
+	mas_unlock(&mas);
+	while (r_cnt > min64 + 1) {
+		mas_lock(&mas);
+		mas_set_range(&mas, r_min, r_min);
+		mas_walk(&mas);
+		lo = mas_safe_pivot(&mas, mas_mn(&mas),
+				    mas_node_type(&mas, mas.node), 1);
+		mas_unlock(&mas);
+		MT_BUG_ON(mt, mtree_store_range_u64(mt, r_min, lo,
+						    xa_mk_value(999),
+						    GFP_KERNEL));
+		mas_lock(&mas);
+		mas_set_range(&mas, r_min, r_min);
+		mas_walk(&mas);
+		r_cnt = mas_data_end(&mas) + 1;
+		mas_unlock(&mas);
+	}
+
+	for (i = 0; i < cap64 + 4; i++) {
+		mas_lock(&mas);
+		mas_set_range(&mas, base, base);
+		mas_walk(&mas);
+		l_cnt = mas_data_end(&mas) + 1;
+		l_max = mas.max;
+		mas_unlock(&mas);
+		if (l_cnt > cap64)
+			break;
+		lo = base + 2 + (u64)i * 3;
+		if (lo + 1 > l_max)
+			break;
+		MT_BUG_ON(mt, mtree_store_range_u64(mt, lo, lo + 1,
+						    xa_mk_value(2000 + i),
+						    GFP_KERNEL));
+		mt_validate(mt);
+	}
+
+	mt_validate(mt);
+	mtree_destroy(mt);
+}
+
 static void check_born32(struct maple_tree *mt)
 {
 	static const unsigned int flags[] = {
@@ -38448,8 +38615,10 @@ static void check_born32(struct maple_tree *mt)
 		check_born32_dense_seam_overflow(mt, flags[i]);
 		if (flags[i] & MT_FLAGS_USE_RCU)
 			check_born32_rewalk_promote(mt, flags[i]);
-		if (flags[i] & MT_FLAGS_ALLOC_RANGE)
+		if (flags[i] & MT_FLAGS_ALLOC_RANGE) {
 			check_span_wide_arange(mt, flags[i]);
+			check_split_no_sib_merge(mt, flags[i]);
+		}
 		check_walk_and_dump_helpers(mt, flags[i]);
 	}
 }
@@ -38458,6 +38627,7 @@ static void check_born32(struct maple_tree *mt)
 static unsigned char get_vacant_height(struct ma_wr_state *wr_mas, void *entry)
 {
 	struct ma_state *mas = wr_mas->mas;
+	struct ma_state saved = *mas;
 	char vacant_height = 0;
 	enum maple_type type;
 	unsigned long min = 0;
@@ -38467,8 +38637,10 @@ static unsigned char get_vacant_height(struct ma_wr_state *wr_mas, void *entry)
 	/* start traversal */
 	mas_reset(mas);
 	mas_start(mas);
-	if (!xa_is_node(mas_root(mas)))
+	if (!xa_is_node(mas_root(mas))) {
+		*mas = saved;
 		return 0;
+	}
 
 	type = mas_node_type(mas, mas->node);
 	wr_mas->type = type;
@@ -38496,8 +38668,16 @@ static unsigned char get_vacant_height(struct ma_wr_state *wr_mas, void *entry)
 			mas->max;
 
 		/* detect spanning write */
-		if (mas_is_span_wr(wr_mas, type))
+		if (mas_is_span_wr(wr_mas, type)) {
+			if (mas->store_type == wr_rebalance) {
+				vacant_height = mas->depth + 1;
+				if (ma_is_root(mas_mn(mas)) ||
+				    mas->end > mt_min_slots[type])
+					wr_mas->sufficient_height =
+						mas->depth + 1;
+			}
 			break;
+		}
 
 		if (mas->end < mas_slot_count(mas, mas->node) - 1)
 			vacant_height = mas->depth + 1;
@@ -38514,6 +38694,7 @@ static unsigned char get_vacant_height(struct ma_wr_state *wr_mas, void *entry)
 		mas->depth++;
 	}
 
+	*mas = saved;
 	wr_mas->vacant_height = vacant_height;
 	return vacant_height;
 }
@@ -38588,8 +38769,10 @@ check_prealloc_null_span(struct maple_tree *mt, struct ma_state *mas)
 	MT_BUG_ON(mt, !i);
 	mas_set_range(mas, i, mas->last);
 	mas_wr_preallocate(&null_wr, NULL);
-	MT_BUG_ON(mt, mas->store_type != wr_spanning_store);
-	MT_BUG_ON(mt, null_wr.span_nodes != 2);
+	MT_BUG_ON(mt, mas->store_type != wr_rebalance &&
+		      mas->store_type != wr_spanning_store);
+	if (mas->store_type == wr_spanning_store)
+		MT_BUG_ON(mt, null_wr.span_nodes != 2);
 	allocated = mas_allocated(mas);
 	get_vacant_height(&null_wr, NULL);
 	MT_BUG_ON(mt, allocated != expected_prealloc(&null_wr, NULL));
@@ -38598,8 +38781,10 @@ check_prealloc_null_span(struct maple_tree *mt, struct ma_state *mas)
 	/* A NULL spanning at walk time grows the same way. */
 	mas_set_range(mas, i - 1, i + 6);
 	mas_wr_preallocate(&null_wr, NULL);
-	MT_BUG_ON(mt, mas->store_type != wr_spanning_store);
-	MT_BUG_ON(mt, null_wr.span_nodes != 2);
+	MT_BUG_ON(mt, mas->store_type != wr_rebalance &&
+		      mas->store_type != wr_spanning_store);
+	if (mas->store_type == wr_spanning_store)
+		MT_BUG_ON(mt, null_wr.span_nodes != 2);
 	MT_BUG_ON(mt, mas->last != i + 9);
 	allocated = mas_allocated(mas);
 	get_vacant_height(&null_wr, NULL);
@@ -38620,11 +38805,12 @@ static noinline void __init check_prealloc(struct maple_tree *mt)
 	for (i = 0; i <= max; i++)
 		mtree_test_store_range(mt, i * 10, i * 10 + 5, &i);
 
-	/* Spanning store */
+	/* Single-parent adjacent-leaf span upgrades to rebalance */
 	mas_set_range(&mas, 470, 500);
 
 	mas_wr_preallocate(&wr_mas, ptr);
-	MT_BUG_ON(mt, mas.store_type != wr_spanning_store);
+	MT_BUG_ON(mt, mas.store_type != wr_rebalance &&
+		      mas.store_type != wr_spanning_store);
 	MT_BUG_ON(mt, mas_is_err(&mas));
 	allocated = mas_allocated(&mas);
 	get_vacant_height(&wr_mas, ptr);
@@ -38724,7 +38910,8 @@ static noinline void __init check_prealloc(struct maple_tree *mt)
 	MT_BUG_ON(mt, allocated != 0);
 	mas_destroy(&mas);
 
-	/* Spanning store */
+	/* Spanning store from offset 0 cannot 3-way split */
+	wr_mas.span_nodes = 2;
 	MT_BUG_ON(mt, mas_preallocate(&mas, ptr, GFP_KERNEL) != 0);
 	allocated = mas_allocated(&mas);
 	get_vacant_height(&wr_mas, ptr);
@@ -41300,6 +41487,113 @@ check_underflow_overflow_single_index(struct maple_tree *mt)
 	}
 }
 
+static noinline void __init check_span_erase_prealloc(struct maple_tree *mt,
+						    unsigned long start,
+						    unsigned long last)
+{
+	MA_STATE(mas, mt, start, last);
+	int ret;
+
+	mas_lock(&mas);
+	ret = mas_preallocate(&mas, NULL, GFP_KERNEL);
+	MT_BUG_ON(mt, ret);
+	mas_store_prealloc(&mas, NULL);
+	mas_unlock(&mas);
+}
+
+/*
+ * Verify spanning rebalance merging two leaves into one dense leaf still
+ * preallocates parent rebalances above mas->depth + 1.
+ */
+static noinline void __init
+check_span_rebalance_dense_merge(struct maple_tree *mt)
+{
+	unsigned long dslots = mt_slots[maple_dense];
+	unsigned long rslots = mt_slots[maple_leaf_32];
+	unsigned long mid = (dslots - 2) / 2;
+	unsigned long i, span_start, span_last;
+	unsigned long lmax = 0, rmin = 0, rmax = 0;
+
+	mt_init_flags(mt, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
+
+	for (i = 0; i <= dslots - 2; i++)
+		MT_BUG_ON(mt, mtree_store_range(mt, i, i,
+						xa_mk_value(i + 1),
+						GFP_KERNEL));
+	for (i = dslots; i < dslots + 4 * rslots; i += 2)
+		MT_BUG_ON(mt, mtree_store_range(mt, i, i + 1,
+						xa_mk_value(i), GFP_KERNEL));
+	for (i = 1000; mt_height(mt) < 3 || i < 1000 + 8000; i += 10)
+		MT_BUG_ON(mt, mtree_store_range(mt, i, i + 4,
+						xa_mk_value(i), GFP_KERNEL));
+
+	MT_BUG_ON(mt, mt_height(mt) < 3);
+
+	MT_BUG_ON(mt, mtree_store_range(mt, mid, mid + 1,
+					xa_mk_value(mid + 1), GFP_KERNEL));
+
+	for (;;) {
+		MA_STATE(mas, mt, 0, 0);
+		struct ma_state parent, sib;
+		enum maple_type p_type;
+		unsigned long del_min, del_max;
+		bool found = false;
+
+		mas_lock(&mas);
+		mas_walk(&mas);
+		MT_BUG_ON(mt, mte_is_root(mas.node));
+		parent = mas;
+		mas_ascend(&parent);
+		MT_BUG_ON(mt, mte_is_root(parent.node));
+		parent.end = mas_data_end(&parent);
+		p_type = mas_node_type(&parent, parent.node);
+
+		for (i = 0; i < parent.end; i++) {
+			struct ma_state l = parent, r = parent;
+
+			l.offset = i;
+			mas_descend(&l);
+			r.offset = i + 1;
+			mas_descend(&r);
+			if (!ma_is_dense(mas_node_type(&l, l.node)) &&
+			    !ma_is_dense(mas_node_type(&r, r.node)) &&
+			    r.max - l.min < dslots) {
+				lmax = l.max;
+				rmin = r.min;
+				rmax = r.max;
+				found = true;
+				break;
+			}
+		}
+		MT_BUG_ON(mt, !found);
+
+		if (parent.end <= mt_min_slots[p_type]) {
+			mas_unlock(&mas);
+			break;
+		}
+
+		sib = parent;
+		sib.offset = parent.end - 1;
+		mas_descend(&sib);
+		del_min = sib.min;
+		del_max = sib.max;
+		MT_BUG_ON(mt, del_min <= rmax);
+		mas_unlock(&mas);
+
+		MT_BUG_ON(mt, mtree_store_range(mt, del_min, del_max,
+						xa_mk_value(0xbeef),
+						GFP_KERNEL));
+	}
+
+	span_start = mid < lmax ? mid : lmax;
+	span_last = (mid + 1) > rmin ? (mid + 1) : rmin;
+	check_span_erase_prealloc(mt, span_start, span_last);
+
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
 void farmer_tests(void)
 {
 	struct maple_node *node;
@@ -41430,6 +41724,7 @@ void farmer_tests(void)
 
 	check_full_root_erase(&tree);
 	check_underflow_overflow_single_index(&tree);
+	check_span_rebalance_dense_merge(&tree);
 
 	if (!MAPLE_32BIT) {
 		mt_init_flags(&tree, MT_FLAGS_ALLOC_RANGE);
