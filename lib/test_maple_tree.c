@@ -4363,6 +4363,173 @@ static noinline void __init check_store_root_status(struct maple_tree *mt)
 	mtree_destroy(mt);
 }
 
+static noinline void __init check_setup_and_marked_resume(struct maple_tree *mt)
+{
+	MA_STATE(mas, mt, 0, 0);
+	void *entry;
+	int i;
+
+	/* mas_find_rev() after pre-walk underflow and overflow. */
+	mt_init_flags(mt, 0);
+	MT_BUG_ON(mt, mtree_store(mt, 0, xa_mk_value(7), GFP_KERNEL));
+	mtree_lock(mt);
+	mas_set(&mas, 5);
+	MT_BUG_ON(mt, mas_prev(&mas, 2) != NULL || !mas_is_underflow(&mas));
+	MT_BUG_ON(mt, mas_find_rev(&mas, 0) != xa_mk_value(7));
+	mtree_unlock(mt);
+	mtree_destroy(mt);
+
+	mt_init_flags(mt, 0);
+	MT_BUG_ON(mt, mtree_store_range(mt, 10, 20, xa_mk_value(1),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range(mt, 30, 40, xa_mk_value(2),
+					GFP_KERNEL));
+	mtree_lock(mt);
+
+	mas_set(&mas, 35);
+	MT_BUG_ON(mt, mas_next(&mas, 20) != NULL || !mas_is_overflow(&mas));
+	MT_BUG_ON(mt, mas_find_rev(&mas, 0) != xa_mk_value(2));
+
+	mas_set(&mas, 35);
+	MT_BUG_ON(mt, mas_prev(&mas, 35) != NULL || !mas_is_underflow(&mas));
+	MT_BUG_ON(mt, mas_find_rev(&mas, 0) != xa_mk_value(1));
+
+	/* mas_next() after pre-walk overflow with stale mas.end. */
+	mas_set(&mas, 10);
+	MT_BUG_ON(mt, mas_walk(&mas) != xa_mk_value(1));
+	mas_reset(&mas);
+	mas_set(&mas, 10);
+	MT_BUG_ON(mt, mas_next(&mas, 5) != NULL || !mas_is_overflow(&mas));
+	entry = mas_next(&mas, 100);
+	MT_BUG_ON(mt, entry != xa_mk_value(2) || mas.index != 30 ||
+		  mas.last != 40);
+
+	mtree_unlock(mt);
+	mtree_destroy(mt);
+
+	/* Resume after mas_find_marked() and mas_find_marked_rev() bounds. */
+	mt_init_flags(mt, MT_FLAGS_MARKS);
+	for (i = 0; i < 120; i++)
+		MT_BUG_ON(mt, mtree_store(mt, i * 2, xa_mk_value(i + 1),
+					  GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_set_mark(mt, 2, MT_MARK_0));
+	MT_BUG_ON(mt, mtree_set_mark(mt, 200, MT_MARK_0));
+
+	mtree_lock(mt);
+
+	/* Repeat & widened mas_find_marked() after internal-node overflow. */
+	mas_set(&mas, 2);
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != xa_mk_value(2));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	entry = mas_find_marked(&mas, 500, MT_MARK_0);
+	MT_BUG_ON(mt, entry != xa_mk_value(101) || mas.index != 200);
+	MT_BUG_ON(mt, mas_find_marked(&mas, 500, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 500, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+
+	/* Internal-node overflow -> mas_next / mas_prev / mas_find*_rev. */
+	mas_set(&mas, 2);
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != xa_mk_value(2));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	entry = mas_next(&mas, 120);
+	MT_BUG_ON(mt, entry != xa_mk_value(52) || mas.index != 102);
+
+	mas_set(&mas, 2);
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != xa_mk_value(2));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	entry = mas_prev(&mas, 0);
+	MT_BUG_ON(mt, entry != xa_mk_value(51) || mas.index != 100);
+
+	mas_set(&mas, 2);
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != xa_mk_value(2));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	entry = mas_find_rev(&mas, 0);
+	MT_BUG_ON(mt, entry != xa_mk_value(51) || mas.index != 100);
+
+	mas_set(&mas, 2);
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != xa_mk_value(2));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	entry = mas_find_marked_rev(&mas, 0, MT_MARK_0);
+	MT_BUG_ON(mt, entry != xa_mk_value(2) || mas.index != 2);
+
+	/* Same-leaf & cross-leaf leaf-level marked overflow. */
+	mas_set(&mas, 2);
+	MT_BUG_ON(mt, mas_find_marked(&mas, 6, MT_MARK_0) != xa_mk_value(2));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 6, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 6, MT_MARK_0) != NULL);
+	entry = mas_next(&mas, 500);
+	MT_BUG_ON(mt, entry != xa_mk_value(5) || mas.index != 8);
+
+	mas_set(&mas, 2);
+	MT_BUG_ON(mt, mas_find_marked(&mas, 196, MT_MARK_0) != xa_mk_value(2));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 196, MT_MARK_0) != NULL ||
+		  !mas_is_overflow(&mas));
+	MT_BUG_ON(mt, mas_find_marked(&mas, 196, MT_MARK_0) != NULL);
+	entry = mas_find_marked(&mas, 500, MT_MARK_0);
+	MT_BUG_ON(mt, entry != xa_mk_value(101) || mas.index != 200);
+
+	/* Repeat & widened mas_find_marked_rev() + cross-leaf & transitions. */
+	mas_set(&mas, 200);
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) !=
+		  xa_mk_value(101));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_underflow(&mas));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_underflow(&mas));
+	entry = mas_find_marked_rev(&mas, 0, MT_MARK_0);
+	MT_BUG_ON(mt, entry != xa_mk_value(2) || mas.index != 2);
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 0, MT_MARK_0) != NULL ||
+		  !mas_is_underflow(&mas));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 0, MT_MARK_0) != NULL ||
+		  !mas_is_underflow(&mas));
+
+	mas_set(&mas, 200);
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) !=
+		  xa_mk_value(101));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_underflow(&mas));
+	entry = mas_prev(&mas, 80);
+	MT_BUG_ON(mt, entry != xa_mk_value(50) || mas.index != 98);
+
+	mas_set(&mas, 200);
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) !=
+		  xa_mk_value(101));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_underflow(&mas));
+	entry = mas_find_rev(&mas, 80);
+	MT_BUG_ON(mt, entry != xa_mk_value(50) || mas.index != 98);
+
+	mas_set(&mas, 200);
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) !=
+		  xa_mk_value(101));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 100, MT_MARK_0) != NULL ||
+		  !mas_is_underflow(&mas));
+	entry = mas_next(&mas, 500);
+	MT_BUG_ON(mt, entry != xa_mk_value(51) || mas.index != 100);
+
+	mas_set(&mas, 200);
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 6, MT_MARK_0) !=
+		  xa_mk_value(101));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 6, MT_MARK_0) != NULL ||
+		  !mas_is_underflow(&mas));
+	MT_BUG_ON(mt, mas_find_marked_rev(&mas, 6, MT_MARK_0) != NULL);
+	entry = mas_find_marked_rev(&mas, 0, MT_MARK_0);
+	MT_BUG_ON(mt, entry != xa_mk_value(2) || mas.index != 2);
+
+	mtree_unlock(mt);
+	mtree_destroy(mt);
+}
+
+
 static noinline void __init check_rev_root_empty(struct maple_tree *mt)
 {
 	MA_STATE(mas, mt, 5, 5);
@@ -5165,6 +5332,7 @@ static int __init maple_tree_seed(void)
 
 	check_empty_area_rev_resume(&tree, MT_FLAGS_ALLOC_RANGE);
 	check_rev_root_empty(&tree);
+	check_setup_and_marked_resume(&tree);
 
 	mt_init_flags(&tree, MT_FLAGS_ALLOC_RANGE);
 	check_rev_gap_first(&tree);
