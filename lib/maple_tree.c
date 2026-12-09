@@ -1594,7 +1594,7 @@ void wr_mas_ascend(struct ma_wr_state *wr_mas)
 	wr_mas->offset_end = mas->offset;
 }
 
-static inline unsigned long ma_leaf_max_gap(struct maple_node *mn,
+static noinline unsigned long ma_leaf_max_gap(struct maple_node *mn,
 		enum maple_type mt, unsigned long min, unsigned long max,
 		unsigned long *pivots, void __rcu **slots)
 {
@@ -1659,27 +1659,6 @@ static inline unsigned long ma_leaf_max_gap(struct maple_node *mn,
 }
 
 /*
- * mas_leaf_max_gap() - Returns the largest gap in a leaf node
- * @mas: the maple state
- *
- * Return: The maximum gap in the leaf.
- */
-static inline unsigned long mas_leaf_max_gap(struct ma_state *mas)
-{
-	enum maple_type mt;
-	struct maple_node *mn;
-	unsigned long *pivots;
-	void __rcu **slots;
-
-	mn = mas_mn(mas);
-	mt = mte_node_type(mas->node);
-	slots = ma_slots(mn, mt);
-	pivots = ma_pivots(mn, mt);
-
-	return ma_leaf_max_gap(mn, mt, mas->min, mas->max, pivots, slots);
-}
-
-/*
  * ma_max_gap() - Get the maximum gap in a maple node (non-leaf)
  * @node: The maple node
  * @gaps: The pointer to the gaps
@@ -1710,30 +1689,6 @@ ma_max_gap(struct maple_node *node, unsigned long *gaps, enum maple_type mt,
 }
 
 /*
- * mas_max_gap() - find the largest gap in a non-leaf node and set the slot.
- * @mas: The maple state.
- *
- * Return: The gap value.
- */
-static inline unsigned long mas_max_gap(struct ma_state *mas)
-{
-	unsigned long *gaps;
-	unsigned char offset;
-	enum maple_type mt;
-	struct maple_node *node;
-
-	mt = mte_node_type(mas->node);
-	if (ma_is_leaf(mt))
-		return mas_leaf_max_gap(mas);
-
-	node = mas_mn(mas);
-	MAS_BUG_ON(mas, mt != maple_arange_64);
-	offset = ma_meta_gap(node);
-	gaps = ma_gaps(node, mt);
-	return gaps[offset];
-}
-
-/*
  * mas_parent_gap() - Set the parent gap and any gaps above, as needed
  * @mas: The maple state
  * @offset: The gap offset in the parent to set
@@ -1742,75 +1697,120 @@ static inline unsigned long mas_max_gap(struct ma_state *mas)
  * Set the parent gap then continue to set the gap upwards, using the metadata
  * of the parent to see if it is necessary to check the node above.
  */
-static inline void mas_parent_gap(struct ma_state *mas, unsigned char offset,
-		unsigned long new)
+static noinline void mas_parent_gap_climb(struct ma_state *mas,
+		struct ma_parent p, unsigned long new)
 {
-	unsigned long meta_gap = 0;
-	struct ma_parent p;
+	unsigned long meta_gap;
 	unsigned long *pgaps;
 	unsigned char meta_offset;
 
-	if (!mas_load_parent(mas, mas->node, &p))
-		return;
+	for (;;) {
+		if (!mas_load_parent(mas, mt_mk_node(p.node, p.type), &p))
+			return;
 
-ascend:
-	MAS_BUG_ON(mas, p.type != maple_arange_64);
-	pgaps = ma_gaps(p.node, p.type);
-	meta_offset = ma_meta_gap(p.node);
-	meta_gap = pgaps[meta_offset];
+		MAS_BUG_ON(mas, p.type != maple_arange_64);
+		pgaps = ma_gaps(p.node, p.type);
+		meta_offset = ma_meta_gap(p.node);
+		meta_gap = pgaps[meta_offset];
+		pgaps[p.slot] = new;
 
-	pgaps[offset] = new;
+		if (meta_gap == new)
+			return;
+
+		if (p.slot != meta_offset) {
+			if (meta_gap > new)
+				return;
+			ma_set_meta_gap(p.node, p.type, p.slot);
+		} else if (new < meta_gap) {
+			new = ma_max_gap(p.node, pgaps, p.type, &meta_offset);
+			ma_set_meta_gap(p.node, p.type, meta_offset);
+		}
+	}
+}
+
+static inline void mas_set_parent_gap(struct ma_state *mas,
+		const struct ma_parent *p, unsigned long new)
+{
+	unsigned long *pgaps = ma_gaps(p->node, p->type);
+	unsigned char meta_offset = ma_meta_gap(p->node);
+	unsigned long meta_gap = pgaps[meta_offset];
+
+	MAS_BUG_ON(mas, p->type != maple_arange_64);
+	pgaps[p->slot] = new;
 
 	if (meta_gap == new)
 		return;
 
-	if (offset != meta_offset) {
+	if (p->slot != meta_offset) {
 		if (meta_gap > new)
 			return;
-
-		ma_set_meta_gap(p.node, p.type, offset);
+		ma_set_meta_gap(p->node, p->type, p->slot);
 	} else if (new < meta_gap) {
-		new = ma_max_gap(p.node, pgaps, p.type, &meta_offset);
-		ma_set_meta_gap(p.node, p.type, meta_offset);
+		new = ma_max_gap(p->node, pgaps, p->type, &meta_offset);
+		ma_set_meta_gap(p->node, p->type, meta_offset);
 	}
 
-	if (!mas_load_parent(mas, mt_mk_node(p.node, p.type), &p))
-		return;
-
-	offset = p.slot;
-	goto ascend;
+	mas_parent_gap_climb(mas, *p, new);
 }
 
 static __always_inline void mas_update_gap_known(struct ma_state *mas,
 		unsigned long gap)
 {
-	unsigned char pslot;
+	struct ma_parent p;
 	unsigned long p_gap;
 
-	pslot = mte_parent_slot(mas->node);
-	p_gap = ma_gaps(mte_parent(mas->node),
-			mas_parent_type(mas, mas->node))[pslot];
+	if (!mas_load_parent(mas, mas->node, &p))
+		return;
 
+	p_gap = ma_gaps(p.node, p.type)[p.slot];
 	if (p_gap != gap)
-		mas_parent_gap(mas, pslot, gap);
+		mas_set_parent_gap(mas, &p, gap);
+}
+
+static noinline void mas_wr_update_leaf_gap(struct ma_wr_state *wr_mas,
+		const struct ma_parent *p, unsigned long p_gap)
+{
+	struct ma_state *mas = wr_mas->mas;
+	struct maple_node *mn = mas_mn(mas);
+	unsigned long max_gap;
+
+	max_gap = ma_leaf_max_gap(mn, wr_mas->type, mas->min, mas->max,
+				  ma_pivots(mn, wr_mas->type),
+				  ma_slots(mn, wr_mas->type));
+	if (p_gap != max_gap)
+		mas_set_parent_gap(mas, p, max_gap);
 }
 
 /*
- * mas_update_gap() - Update a nodes gaps and propagate up if necessary.
- * @mas: the maple state.
+ * mas_wr_update_gap() - Update a leaf's parent gap after a single-node store
+ * and propagate up if necessary.
+ * @wr_mas: The maple write state.
  */
-static inline void mas_update_gap(struct ma_state *mas)
+static __always_inline void mas_wr_update_gap(struct ma_wr_state *wr_mas)
 {
-	unsigned long max_gap;
+	struct ma_state *mas = wr_mas->mas;
+	struct ma_parent p;
+	unsigned long p_gap;
 
 	if (!mt_is_alloc(mas->tree))
 		return;
 
-	if (mte_is_root(mas->node))
+	if (!mas_load_parent(mas, mas->node, &p))
 		return;
 
-	max_gap = mas_max_gap(mas);
-	mas_update_gap_known(mas, max_gap);
+	p_gap = ma_gaps(p.node, p.type)[p.slot];
+	if (!wr_mas->entry) {
+		unsigned long max_gap = mas->last - mas->index + 1;
+
+		if (max_gap > p_gap)
+			mas_set_parent_gap(mas, &p, max_gap);
+		return;
+	}
+
+	if (wr_mas->end_piv - wr_mas->r_min + 1 < p_gap)
+		return;
+
+	mas_wr_update_leaf_gap(wr_mas, &p, p_gap);
 }
 
 /* ma_marks_lost() - Subset of @lost absent from every slot of @node. */
@@ -3805,7 +3805,7 @@ static inline void mas_wr_node_store(struct ma_wr_state *wr_mas)
 	}
 	trace_ma_write(TP_FCT, mas, 0, wr_mas->entry);
 	if (gap)
-		mas_update_gap(mas);
+		mas_wr_update_gap(wr_mas);
 	if (lost)
 		mas_update_marks(mas, lost);
 	mas->end = new_end;
@@ -3873,7 +3873,7 @@ static inline void mas_wr_slot_store(struct ma_wr_state *wr_mas)
 	 * entry in the original two ranges.
 	 */
 	if (!wr_mas->entry || gap)
-		mas_update_gap(mas);
+		mas_wr_update_gap(wr_mas);
 }
 
 /*
@@ -3974,7 +3974,7 @@ static inline void mas_wr_exact_fit(struct ma_wr_state *wr_mas)
 	if (!wr_mas->entry)
 		mas_wr_clear_marks(wr_mas);
 
-	mas_update_gap(mas);
+	mas_wr_update_gap(wr_mas);
 }
 
 /*
@@ -4042,7 +4042,7 @@ static inline void mas_wr_append(struct ma_wr_state *wr_mas)
 	}
 
 	if (!wr_mas->content || !wr_mas->entry)
-		mas_update_gap(mas);
+		mas_wr_update_gap(wr_mas);
 
 	mas->end = new_end;
 	trace_ma_write(TP_FCT, mas, new_end, wr_mas->entry);
