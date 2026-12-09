@@ -3534,7 +3534,6 @@ static inline void mas_new_root(struct ma_state *mas, void *entry)
 	unsigned long *pivots;
 	u8 *marks;
 
-
 	WARN_ON_ONCE(!mas_is_whole_tree(mas));
 
 	if (!entry) {
