@@ -1398,12 +1398,13 @@ retry:
 		root = mas_root(mas);
 		/* Tree with nodes */
 		if (likely(xa_is_node(root))) {
-			mas->status = ma_active;
-			mas->node = mte_safe_root(root);
-			mas->offset = 0;
-			if (mte_dead_node(mas->node))
+			root = mte_safe_root(root);
+			if (unlikely(mte_dead_node(root)))
 				goto retry;
 
+			mas->node = root;
+			mas->offset = 0;
+			mas->status = ma_active;
 			return NULL;
 		}
 
@@ -3886,18 +3887,40 @@ static inline void mas_wr_slot_store(struct ma_wr_state *wr_mas)
  *
  * Return: True if the store now spans nodes.
  */
-static noinline bool mas_wr_extend_null(struct ma_wr_state *wr_mas)
+static noinline bool mas_wr_extend_null_span(struct ma_wr_state *wr_mas,
+					     bool check_next, bool check_prev)
 {
 	struct ma_state *mas = wr_mas->mas;
 	bool spanning = false;
+
+	if (check_next)
+		spanning = mas_next_is_null(mas);
+	if (check_prev)
+		spanning |= mas_prev_is_null(mas);
+
+	if (spanning) {
+		wr_mas->sufficient_height = 0;
+		wr_mas->vacant_height = 0;
+		mas_reset(mas);
+		wr_mas->content = mas_start_wr(mas);
+		mas_wr_walk(wr_mas);
+	}
+
+	return spanning;
+}
+
+static inline bool mas_wr_extend_null(struct ma_wr_state *wr_mas)
+{
+	struct ma_state *mas = wr_mas->mas;
+	bool check_next = false, check_prev = false;
 
 	if (!wr_mas->slots[wr_mas->offset_end]) {
 		/* If this one is null, the next and prev are not */
 		mas->last = wr_mas->end_piv;
 	} else if (mas->last == wr_mas->end_piv) {
-		if (mas->end == wr_mas->offset_end) {
-			if (mas->max != ULONG_MAX)
-				spanning = mas_next_is_null(mas);
+		/* Check next slot if we are overwriting the end */
+		if (unlikely(mas->end == wr_mas->offset_end)) {
+			check_next = mas->max != ULONG_MAX;
 		} else if (!wr_mas->slots[wr_mas->offset_end + 1]) {
 			wr_mas->offset_end++;
 			if (wr_mas->offset_end == mas->end)
@@ -3913,9 +3936,8 @@ static noinline bool mas_wr_extend_null(struct ma_wr_state *wr_mas)
 		mas->index = wr_mas->r_min;
 	} else if (mas->index == wr_mas->r_min) {
 		/* Check prev slot if we are overwriting the start */
-		if (!mas->offset) {
-			if (mas->index)
-				spanning |= mas_prev_is_null(mas);
+		if (unlikely(!mas->offset)) {
+			check_prev = mas->index != 0;
 		} else if (!wr_mas->slots[mas->offset - 1]) {
 			mas->offset--;
 			wr_mas->r_min = mas->index =
@@ -3924,19 +3946,19 @@ static noinline bool mas_wr_extend_null(struct ma_wr_state *wr_mas)
 		}
 	}
 
-	if (spanning) {
-		wr_mas->sufficient_height = 0;
-		wr_mas->vacant_height = 0;
-		mas_reset(mas);
-		wr_mas->content = mas_start_wr(mas);
-		mas_wr_walk(wr_mas);
-	}
+	if (unlikely(check_next || check_prev))
+		return mas_wr_extend_null_span(wr_mas, check_next, check_prev);
 
-	return spanning;
+	return false;
 }
 
 static inline void mas_wr_end_piv(struct ma_wr_state *wr_mas)
 {
+	if (likely(wr_mas->mas->last <= wr_mas->r_max)) {
+		wr_mas->end_piv = wr_mas->r_max;
+		return;
+	}
+
 	while ((wr_mas->offset_end < wr_mas->mas->end) &&
 	       (wr_mas->mas->last > wr_mas->pivots[wr_mas->offset_end]))
 		wr_mas->offset_end++;
