@@ -2850,7 +2850,7 @@ static unsigned char ma_dense_count(struct maple_tree *mt, void __rcu **slots,
  * mas_wr_dense_walk() - Locate @mas->index (and its NULL run, if NULL) in a
  * dense leaf.
  */
-static void mas_wr_dense_walk(struct ma_wr_state *wr_mas)
+static noinline void mas_wr_dense_walk(struct ma_wr_state *wr_mas)
 {
 	struct ma_state *mas = wr_mas->mas;
 	void __rcu **slots;
@@ -3273,6 +3273,43 @@ static inline void node_clear_tail(struct maple_node *node,
 	ma_layout_of(&l, node, type);
 	ma_clear_range(&l, new_end + 1, last);
 	ma_layout_set_meta(&l, 0, new_end);
+}
+
+/* ma_leaf_clear_tail() - Clear unused tail past @new_end and update end. */
+static inline void ma_leaf_clear_tail(const struct ma_layout *l,
+		unsigned char new_end)
+{
+	unsigned char last = l->t.pivots;
+	void __rcu **slots = ma_layout_slots(l);
+	unsigned char i;
+
+	if (new_end >= last) {
+		WARN_ON_ONCE(new_end > last);
+		return;
+	}
+
+	if (l->t.is32) {
+		u32 *p = ma_layout_p32(l);
+
+		for (i = new_end + 1; i < last; i++) {
+			slots[i] = NULL;
+			p[i] = 0;
+		}
+	} else {
+		u64 *p = ma_layout_p64(l);
+
+		for (i = new_end + 1; i < last; i++) {
+			slots[i] = NULL;
+			p[i] = 0;
+		}
+	}
+	slots[last] = NULL;
+
+	if (l->t.mark)
+		ma_mark_clear_slots(ma_layout_marks(l), new_end + 1,
+				    last - new_end);
+
+	ma_layout_set_meta(l, 0, new_end);
 }
 
 struct ma_walk {
@@ -3746,8 +3783,8 @@ static void cp_iter_start(struct cp_iter *it, struct maple_copy *cp, u64 min)
  *
  * Return: The last index of the entry.
  */
-static u64 cp_iter_next(struct maple_copy *cp, struct maple_tree *mt,
-		struct cp_iter *it, bool *null)
+static __always_inline u64 cp_iter_next(struct maple_copy *cp,
+		struct maple_tree *mt, struct cp_iter *it, bool *null)
 {
 	void __rcu **slots = ma_layout_slots(&it->l);
 	unsigned char end = cp->src[it->s].end;
@@ -3798,8 +3835,8 @@ static unsigned char cp_data_32b_dense(struct maple_copy *cp,
  * cp_dense_ends() - Quick bound check for whether leading or trailing entries
  * can fit in a dense leaf.
  */
-static bool cp_dense_ends(struct maple_copy *cp, u64 min, unsigned char cap,
-		unsigned char slots)
+static noinline bool cp_dense_ends(struct maple_copy *cp, u64 min,
+		unsigned char cap, unsigned char slots)
 {
 	typeof(cp->src[0]) *first = &cp->src[0];
 	typeof(cp->src[0]) *last = &cp->src[cp->s_count - 1];
@@ -4255,9 +4292,9 @@ void multi_src_setup(struct maple_copy *cp, struct ma_wr_state *l_wr_mas,
  * node_to_dense() - Expand singletons/NULLs from range @s to zeroed dense @d.
  * Return: The last index copied.
  */
-static u64 node_to_dense(struct ma_state *mas, const struct ma_layout *s,
-		unsigned char start, unsigned char size, u64 index,
-		const struct ma_layout *d)
+static noinline u64 node_to_dense(struct ma_state *mas,
+		const struct ma_layout *s, unsigned char start,
+		unsigned char size, u64 index, const struct ma_layout *d)
 {
 	void __rcu **s_slots = ma_layout_slots(s);
 	void __rcu **d_slots = ma_layout_slots(d);
@@ -4303,7 +4340,7 @@ struct dense_copied {
  *
  * Copies to the end of the source or until the destination is full.
  */
-static struct dense_copied dense_to_node(struct ma_state *mas,
+static noinline struct dense_copied dense_to_node(struct ma_state *mas,
 		const struct ma_layout *s, unsigned char start, unsigned char room,
 		unsigned char s_end, u64 index, const struct ma_layout *d,
 		unsigned char d_start)
@@ -4338,7 +4375,7 @@ static struct dense_copied dense_to_node(struct ma_state *mas,
 }
 
 /* dense_to_dense() - Copy entries from dense @s to zeroed dense @d. */
-static struct dense_copied dense_to_dense(struct ma_state *mas,
+static noinline struct dense_copied dense_to_dense(struct ma_state *mas,
 		const struct ma_layout *s, unsigned char start, unsigned char room,
 		unsigned char s_end, u64 index, const struct ma_layout *d)
 {
@@ -5424,63 +5461,88 @@ static inline u8 mas_wr_node_replace(struct ma_wr_state *wr_mas,
 	struct maple_enode *old_enode = mas->node;
 	enum maple_type type = wr_mas->type;
 	unsigned char old_offset = mas->offset;
-	unsigned char entry_offset, suffix_len, node_pivots;
+	unsigned char entry_offset, suffix_len, node_pivots, i;
 	struct maple_node *newnode;
 	void __rcu **dst_slots;
 	u8 *src_marks, *dst_marks;
-	struct ma_pivs dp;
+	struct ma_layout l;
 	u8 entry_marks;
 
 	entry_marks = 0;
-	node_pivots = mt_pivots[type];
 	entry_offset = old_offset + (wr_mas->r_min < mas->index);
 	newnode = mas_pop_node(mas);
 	newnode->parent = mas_mn(mas)->parent;
-	dst_slots = ma_slots(newnode, type);
-	dp = ma_pivs_of(newnode, type, mas->min);
+	ma_layout_of(&l, newnode, type);
+	node_pivots = l.t.pivots;
+	dst_slots = ma_layout_slots(&l);
 	dst_marks = src_marks = NULL;
-	if (mt_has_marks(mas->tree)) {
-		dst_marks = ma_marks(newnode, type);
-		src_marks = ma_marks(wr_mas->node, type);
+	if (l.t.mark) {
+		dst_marks = ma_layout_marks(&l);
+		src_marks = (void *)wr_mas->node + l.t.mark;
 	}
 	if (old_offset) {
-		if (dp.is32)
-			memcpy(dp.p32, wr_mas->pivots32, sizeof(u32) * old_offset);
-		else
-			memcpy(dp.p64, wr_mas->pivots, sizeof(u64) * old_offset);
-		memcpy(dst_slots, wr_mas->slots, sizeof(void __rcu *) * old_offset);
+		if (l.t.is32) {
+			u32 *dp = ma_layout_p32(&l);
+			const u32 *sp = wr_mas->pivots32;
+
+			for (i = 0; i < old_offset; i++) {
+				dp[i] = sp[i];
+				dst_slots[i] = wr_mas->slots[i];
+			}
+		} else {
+			u64 *dp = ma_layout_p64(&l);
+			const u64 *sp = wr_mas->pivots;
+
+			for (i = 0; i < old_offset; i++) {
+				dp[i] = sp[i];
+				dst_slots[i] = wr_mas->slots[i];
+			}
+		}
 		if (dst_marks)
 			memcpy(dst_marks, src_marks, old_offset);
 	}
 
 	if (entry_offset != old_offset) {
 		rcu_assign_pointer(dst_slots[old_offset], wr_mas->content);
-		ma_pivs_set(&dp, old_offset, mas->index - 1);
+		ma_layout_set_pivot(&l, old_offset, mas->index - 1);
 		if (dst_marks)
 			dst_marks[old_offset] = src_marks[old_offset];
 	}
 
 	if (entry_offset < node_pivots)
-		ma_pivs_set(&dp, entry_offset, mas->last);
+		ma_layout_set_pivot(&l, entry_offset, mas->last);
 	rcu_assign_pointer(dst_slots[entry_offset], wr_mas->entry);
 
 	if (offset_end <= mas->end) {
+		void __rcu **ds = dst_slots + entry_offset + 1;
+		void __rcu **ss = wr_mas->slots + offset_end;
+
 		suffix_len = mas->end - offset_end + 1;
-		memcpy(dst_slots + entry_offset + 1, wr_mas->slots + offset_end,
-		       sizeof(void __rcu *) * suffix_len);
-		if (dp.is32)
-			memcpy(dp.p32 + entry_offset + 1,
-			       wr_mas->pivots32 + offset_end,
-			       sizeof(u32) * (suffix_len - 1));
-		else
-			memcpy(dp.p64 + entry_offset + 1,
-			       wr_mas->pivots + offset_end,
-			       sizeof(u64) * (suffix_len - 1));
+		if (suffix_len > 1) {
+			if (l.t.is32) {
+				u32 *dp = ma_layout_p32(&l) + entry_offset + 1;
+				const u32 *sp = wr_mas->pivots32 + offset_end;
+
+				for (i = 0; i < suffix_len - 1; i++) {
+					dp[i] = sp[i];
+					ds[i] = ss[i];
+				}
+			} else {
+				u64 *dp = ma_layout_p64(&l) + entry_offset + 1;
+				const u64 *sp = wr_mas->pivots + offset_end;
+
+				for (i = 0; i < suffix_len - 1; i++) {
+					dp[i] = sp[i];
+					ds[i] = ss[i];
+				}
+			}
+		}
+		dst_slots[new_end] = wr_mas->slots[mas->end];
 		if (dst_marks)
-			memcpy(dst_marks + entry_offset + 1, src_marks + offset_end,
-			       suffix_len);
+			memcpy(dst_marks + entry_offset + 1,
+			       src_marks + offset_end, suffix_len);
 		if (new_end < node_pivots)
-			ma_pivs_set(&dp, new_end, mas->max);
+			ma_layout_set_pivot(&l, new_end, mas->max);
 	}
 
 	if (dst_marks) {
@@ -5490,13 +5552,13 @@ static inline u8 mas_wr_node_replace(struct ma_wr_state *wr_mas,
 	}
 
 	mas->offset = entry_offset;
-	node_clear_tail(newnode, type, new_end);
+	ma_leaf_clear_tail(&l, new_end);
 	mas->node = mt_mk_node(newnode, type);
 	mas_replace_node(mas, old_enode, mas_mt_height(mas));
 	return wr_mas->entry ? 0 : entry_marks;
 }
 
-static inline u8 mas_wr_node_shift(struct ma_wr_state *wr_mas,
+static noinline u8 mas_wr_node_shift(struct ma_wr_state *wr_mas,
 		unsigned char offset_end, unsigned char new_end)
 {
 	struct ma_state *mas = wr_mas->mas;
@@ -6142,8 +6204,8 @@ static bool cp_singles(struct maple_copy *cp, struct maple_tree *mt, u64 min,
  * The range of the leaf must fit the slots of a dense leaf and every entry must
  * be a single index or a NULL.  The range rules most leaves out at once.
  */
-static bool cp_fits_dense(struct maple_copy *cp, struct ma_wr_state *wr_mas,
-		struct ma_state *sib)
+static noinline bool cp_fits_dense(struct maple_copy *cp,
+		struct ma_wr_state *wr_mas, struct ma_state *sib)
 {
 	struct ma_state *mas = wr_mas->mas;
 
@@ -6169,8 +6231,9 @@ static inline bool mas_child_dense(struct ma_state *parent, unsigned char offset
  * push_dense_left() - Try pushing leading singletons/NULLs into a left dense
  * sibling on split (must still stay two nodes).
  */
-static bool push_dense_left(struct maple_copy *cp, struct ma_wr_state *wr_mas,
-		struct ma_state *sib, struct ma_state *parent)
+static noinline bool push_dense_left(struct maple_copy *cp,
+		struct ma_wr_state *wr_mas, struct ma_state *sib,
+		struct ma_state *parent)
 {
 	struct ma_state *mas = wr_mas->mas;
 	unsigned char need, slots;
@@ -6215,8 +6278,9 @@ static bool push_dense_left(struct maple_copy *cp, struct ma_wr_state *wr_mas,
  * that much earlier.  The data ends in the dense leaf, so the leaf type of its
  * max sizes what stays behind.
  */
-static bool push_dense_right(struct maple_copy *cp, struct ma_wr_state *wr_mas,
-		struct ma_state *sib, struct ma_state *parent)
+static noinline bool push_dense_right(struct maple_copy *cp,
+		struct ma_wr_state *wr_mas, struct ma_state *sib,
+		struct ma_state *parent)
 {
 	struct ma_state *mas = wr_mas->mas;
 	unsigned char slots, cap, k;
@@ -6254,8 +6318,9 @@ static bool push_dense_right(struct maple_copy *cp, struct ma_wr_state *wr_mas,
 }
 
 /* merge_dense() - Try merging @wr_mas with an adjacent dense/range sibling. */
-static bool merge_dense(struct maple_copy *cp, struct ma_wr_state *wr_mas,
-		struct ma_state *sib, struct ma_state *parent)
+static noinline bool merge_dense(struct maple_copy *cp,
+		struct ma_wr_state *wr_mas, struct ma_state *sib,
+		struct ma_state *parent)
 {
 	struct ma_state *mas = wr_mas->mas;
 	unsigned char slots = mt_slots[mt_dense_type(mas->tree)];
@@ -6386,7 +6451,7 @@ use_sib:
  * mas_wr_split() - Expand one node into two
  * @wr_mas: The write maple state
  */
-static void mas_wr_split(struct ma_wr_state *wr_mas)
+static noinline void mas_wr_split(struct ma_wr_state *wr_mas)
 {
 	struct ma_state parent;
 	struct ma_state *mas;
@@ -6419,7 +6484,7 @@ static void mas_wr_split(struct ma_wr_state *wr_mas)
  * Rebalance is different than a spanning store in that the write state is
  * already at the leaf node that's being altered.
  */
-static void mas_wr_rebalance(struct ma_wr_state *wr_mas)
+static noinline void mas_wr_rebalance(struct ma_wr_state *wr_mas)
 {
 	struct ma_state parent;
 	struct ma_state *mas;
