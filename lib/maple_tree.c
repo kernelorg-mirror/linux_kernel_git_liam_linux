@@ -700,6 +700,58 @@ static __always_inline bool mte_dead_node(const struct maple_enode *enode)
 }
 
 /*
+ * The arrays of a node of each type: where each starts, its pivot count and
+ * its width.  No array starts at the parent pointer, so 0 is an array the type
+ * has not got.  One word, so a layout takes it in a load.
+ */
+struct ma_type_layout {
+	unsigned char slot;
+	unsigned char pivot;
+	unsigned char gap;
+	unsigned char mark;
+	unsigned char meta;
+	unsigned char pivots;
+	bool is32;
+	unsigned char type;
+};
+
+#define MA_OFFSET(member)	offsetof(struct maple_node, member)
+#define MA_TYPE_LAYOUT(t, n, w, ...)					\
+	[t] = { .pivots = n, .is32 = (w) == 32, .type = t, __VA_ARGS__ }
+#define MA_RANGE_ARRAYS(l)	.slot = MA_OFFSET(l.slot),		\
+	.pivot = MA_OFFSET(l.pivot), .meta = MA_OFFSET(l.meta)
+#define MA_ARANGE_ARRAYS(l)	MA_RANGE_ARRAYS(l), .gap = MA_OFFSET(l.gap)
+#define MA_MRANGE_ARRAYS(l)	MA_RANGE_ARRAYS(l), .mark = MA_OFFSET(l.mark)
+
+static const struct ma_type_layout mt_layouts[] = {
+	MA_TYPE_LAYOUT(maple_leaf_64, MAPLE_RANGE64_SLOTS - 1, 64,
+		       MA_RANGE_ARRAYS(mr64)),
+	MA_TYPE_LAYOUT(maple_range_64, MAPLE_RANGE64_SLOTS - 1, 64,
+		       MA_RANGE_ARRAYS(mr64)),
+	MA_TYPE_LAYOUT(maple_leaf_32, MAPLE_RANGE32_SLOTS - 1, 32,
+		       MA_RANGE_ARRAYS(mr32)),
+	MA_TYPE_LAYOUT(maple_range_32, MAPLE_RANGE32_SLOTS - 1, 32,
+		       MA_RANGE_ARRAYS(mr32)),
+	MA_TYPE_LAYOUT(maple_arange_64, MAPLE_ARANGE64_SLOTS - 1, 64,
+		       MA_ARANGE_ARRAYS(ma64)),
+	MA_TYPE_LAYOUT(maple_arange_32, MAPLE_ARANGE32_SLOTS - 1, 32,
+		       MA_ARANGE_ARRAYS(ma32)),
+	MA_TYPE_LAYOUT(maple_mleaf_64, MAPLE_MRANGE64_SLOTS - 1, 64,
+		       MA_MRANGE_ARRAYS(mm64)),
+	MA_TYPE_LAYOUT(maple_mrange_64, MAPLE_MRANGE64_SLOTS - 1, 64,
+		       MA_MRANGE_ARRAYS(mm64)),
+	MA_TYPE_LAYOUT(maple_mleaf_32, MAPLE_MRANGE32_SLOTS - 1, 32,
+		       MA_MRANGE_ARRAYS(mm32)),
+	MA_TYPE_LAYOUT(maple_mrange_32, MAPLE_MRANGE32_SLOTS - 1, 32,
+		       MA_MRANGE_ARRAYS(mm32)),
+	MA_TYPE_LAYOUT(maple_dense, 0, 64, .slot = MA_OFFSET(slot)),
+	/* The copy node is only ever a source; its metadata is never read. */
+	MA_TYPE_LAYOUT(maple_copy, 3, 64, .slot = MA_OFFSET(cp.slot),
+		       .pivot = MA_OFFSET(cp.pivot), .gap = MA_OFFSET(cp.gap),
+		       .mark = MA_OFFSET(cp.mark), .meta = MA_OFFSET(mr64.meta)),
+};
+
+/*
  * ma_pivots() - Get a pointer to the maple node pivots.
  * @node: the maple node
  * @type: the node type
@@ -711,56 +763,20 @@ static __always_inline bool mte_dead_node(const struct maple_enode *enode)
 static __always_inline
 u64 *ma_pivots(struct maple_node *node, enum maple_type type)
 {
-	switch (type) {
-	case maple_arange_64:
-		return node->ma64.pivot;
-	case maple_mleaf_64:
-	case maple_mrange_64:
-		return node->mm64.pivot;
-	case maple_range_64:
-	case maple_leaf_64:
-		return node->mr64.pivot;
-	case maple_copy:
-		return node->cp.pivot;
-	case maple_leaf_32:
-	case maple_range_32:
-	case maple_arange_32:
-	case maple_mleaf_32:
-	case maple_mrange_32:
-		return NULL; /* Use ma_pivots32() */
-	case maple_dense:
-		return NULL;
-	default:
-	case maple_invalid:
-		return NULL;
-	}
-	return NULL;
+	unsigned char off = mt_layouts[type].pivot;
+
+	return (off && !mt_layouts[type].is32) ? (u64 *)((void *)node + off) :
+						 NULL;
 }
 
 /* ma_pivots32() - Pointer to @node's u32 pivot array, or NULL. */
 static __always_inline
 u32 *ma_pivots32(struct maple_node *node, enum maple_type type)
 {
-	switch (type) {
-	case maple_arange_64:
-	case maple_mleaf_64:
-	case maple_mrange_64:
-	case maple_range_64:
-	case maple_leaf_64:
-	case maple_copy:
-		return NULL; /* Use ma_pivot() */
-	case maple_arange_32:
-		return node->ma32.pivot;
-	case maple_range_32:
-	case maple_leaf_32:
-		return node->mr32.pivot;
-	case maple_mleaf_32:
-	case maple_mrange_32:
-		return node->mm32.pivot;
-	case maple_invalid:
-	default:
-		return NULL;
-	}
+	unsigned char off = mt_layouts[type].pivot;
+
+	return (off && mt_layouts[type].is32) ? (u32 *)((void *)node + off) :
+						NULL;
 }
 
 /*
@@ -773,27 +789,10 @@ u32 *ma_pivots32(struct maple_node *node, enum maple_type type)
 static __always_inline u64 *ma_gaps(struct maple_node *node,
 		enum maple_type type)
 {
-	switch (type) {
-	case maple_invalid:
-		return NULL;
-	case maple_arange_64:
-		return node->ma64.gap;
-	case maple_copy:
-		return node->cp.gap;
-	case maple_mleaf_64:
-	case maple_range_64:
-	case maple_leaf_64:
-	case maple_mrange_64:
-	case maple_dense:
-	case maple_mleaf_32:
-	case maple_mrange_32:
-		return NULL;
-	case maple_leaf_32:
-	case maple_range_32:
-	case maple_arange_32: /* Use ma_gaps32() */
-		return NULL;
-	}
-	return NULL;
+	unsigned char off = mt_layouts[type].gap;
+
+	return (off && !mt_layouts[type].is32) ? (u64 *)((void *)node + off) :
+						 NULL;
 }
 
 static __always_inline
@@ -813,28 +812,13 @@ static __always_inline
 u64 ma_pivot(struct maple_node *node, enum maple_type type,
 		unsigned char offset)
 {
-	switch (type) {
-	case maple_arange_64:
-		return node->ma64.pivot[offset];
-	case maple_mleaf_64:
-	case maple_mrange_64:
-		return node->mm64.pivot[offset];
-	case maple_range_64:
-	case maple_leaf_64:
-		return node->mr64.pivot[offset];
-	case maple_copy:
-		return node->cp.pivot[offset];
-	case maple_arange_32:
-		return node->ma32.pivot[offset];
-	case maple_range_32:
-	case maple_leaf_32:
-		return node->mr32.pivot[offset];
-	case maple_mleaf_32:
-	case maple_mrange_32:
-		return node->mm32.pivot[offset];
-	default:
+	unsigned char off = mt_layouts[type].pivot;
+
+	if (!off)
 		return 0;
-	}
+	if (mt_layouts[type].is32)
+		return ((u32 *)((void *)node + off))[offset];
+	return ((u64 *)((void *)node + off))[offset];
 }
 
 /*
@@ -915,16 +899,13 @@ static __always_inline
 u64 ma_gap(struct maple_node *node, enum maple_type type,
 		unsigned char offset)
 {
-	switch (type) {
-	case maple_arange_64:
-		return node->ma64.gap[offset];
-	case maple_arange_32:
-		return node->ma32.gap[offset];
-	case maple_copy:
-		return node->cp.gap[offset];
-	default:
+	unsigned char off = mt_layouts[type].gap;
+
+	if (!off)
 		return 0;
-	}
+	if (mt_layouts[type].is32)
+		return ((u32 *)((void *)node + off))[offset];
+	return ((u64 *)((void *)node + off))[offset];
 }
 
 /*
@@ -944,20 +925,15 @@ static inline
 void ma_set_gap(struct maple_node *node, enum maple_type type,
 		unsigned char offset, u64 val)
 {
+	unsigned char off = mt_layouts[type].gap;
+
 	ma_warn_narrow(type, val);
-	switch (type) {
-	case maple_arange_64:
-		node->ma64.gap[offset] = val;
-		break;
-	case maple_arange_32:
-		node->ma32.gap[offset] = (u32)val;
-		break;
-	case maple_copy:
-		node->cp.gap[offset] = val;
-		break;
-	default:
-		break;
-	}
+	if (!off)
+		return;
+	if (mt_layouts[type].is32)
+		((u32 *)((void *)node + off))[offset] = (u32)val;
+	else
+		((u64 *)((void *)node + off))[offset] = val;
 }
 
 /* ma_set_pivot() - Write pivot @offset of @node width-aware, narrowing to u32
@@ -966,36 +942,15 @@ static inline
 void ma_set_pivot(struct maple_node *node, enum maple_type type,
 		unsigned char offset, u64 val)
 {
+	unsigned char off = mt_layouts[type].pivot;
+
 	ma_warn_narrow(type, val);
-	switch (type) {
-	case maple_arange_64:
-		node->ma64.pivot[offset] = val;
-		break;
-	case maple_mleaf_64:
-	case maple_mrange_64:
-		node->mm64.pivot[offset] = val;
-		break;
-	case maple_range_64:
-	case maple_leaf_64:
-		node->mr64.pivot[offset] = val;
-		break;
-	case maple_copy:
-		node->cp.pivot[offset] = val;
-		break;
-	case maple_arange_32:
-		node->ma32.pivot[offset] = (u32)val;
-		break;
-	case maple_range_32:
-	case maple_leaf_32:
-		node->mr32.pivot[offset] = (u32)val;
-		break;
-	case maple_mleaf_32:
-	case maple_mrange_32:
-		node->mm32.pivot[offset] = (u32)val;
-		break;
-	default:
-		break;
-	}
+	if (!off)
+		return;
+	if (mt_layouts[type].is32)
+		((u32 *)((void *)node + off))[offset] = (u32)val;
+	else
+		((u64 *)((void *)node + off))[offset] = val;
 }
 
 /*
@@ -1035,18 +990,9 @@ unsigned char ma_pivot_offset(struct maple_node *node,
 
 static inline u8 *ma_marks(struct maple_node *node, enum maple_type type)
 {
-	switch (type) {
-	case maple_mleaf_64:
-	case maple_mrange_64:
-		return node->mm64.mark;
-	case maple_mleaf_32:
-	case maple_mrange_32:
-		return node->mm32.mark;
-	case maple_copy:
-		return node->cp.mark;
-	default:
-		return NULL;
-	}
+	unsigned char off = mt_layouts[type].mark;
+
+	return off ? (u8 *)((void *)node + off) : NULL;
 }
 
 static inline bool ma_mark_test(u8 *marks, enum maple_type type,
@@ -1172,32 +1118,9 @@ static inline void mte_set_pivot(struct maple_enode *mn, unsigned char piv,
 static __always_inline
 void __rcu **ma_slots(struct maple_node *mn, enum maple_type mt)
 {
-	switch (mt) {
-	case maple_invalid:
-		return NULL;
-	case maple_arange_64:
-		return mn->ma64.slot;
-	case maple_mleaf_64:
-	case maple_mrange_64:
-		return mn->mm64.slot;
-	case maple_range_64:
-	case maple_leaf_64:
-		return mn->mr64.slot;
-	case maple_copy:
-		return mn->cp.slot;
-	case maple_arange_32:
-		return mn->ma32.slot;
-	case maple_range_32:
-	case maple_leaf_32:
-		return mn->mr32.slot;
-	case maple_mleaf_32:
-	case maple_mrange_32:
-		return mn->mm32.slot;
-	case maple_dense:
-		return mn->slot;
-	}
+	unsigned char off = mt_layouts[mt].slot;
 
-	return NULL;
+	return off ? (void __rcu **)((void *)mn + off) : NULL;
 }
 
 static inline bool mt_write_locked(const struct maple_tree *mt)
@@ -1281,25 +1204,7 @@ static inline void *mas_root_locked(struct ma_state *mas)
 static __always_inline
 struct maple_metadata *ma_meta(struct maple_node *mn, enum maple_type mt)
 {
-	switch (mt) {
-	case maple_invalid:
-		return NULL;
-	case maple_arange_64:
-		return &mn->ma64.meta;
-	case maple_mleaf_64:
-	case maple_mrange_64:
-		return &mn->mm64.meta;
-	case maple_arange_32:
-		return &mn->ma32.meta;
-	case maple_range_32:
-	case maple_leaf_32:
-		return &mn->mr32.meta;
-	case maple_mleaf_32:
-	case maple_mrange_32:
-		return &mn->mm32.meta;
-	default:
-		return &mn->mr64.meta;
-	}
+	return (struct maple_metadata *)((void *)mn + mt_layouts[mt].meta);
 }
 
 /*
@@ -1338,7 +1243,7 @@ static __always_inline unsigned char ma_meta_end(struct maple_node *mn,
  * @mn: The maple node
  * @mt: The maple node type
  */
-static inline unsigned char ma_meta_gap(struct maple_node *mn,
+static __always_inline unsigned char ma_meta_gap(struct maple_node *mn,
 		enum maple_type mt)
 {
 	return ma_meta(mn, mt)->gap;
@@ -1358,59 +1263,6 @@ static inline void ma_set_meta_gap(struct maple_node *mn, enum maple_type mt,
 
 	meta->gap = offset;
 }
-
-/*
- * The arrays of a node of each type: where each starts, its pivot count and
- * its width.  No array starts at the parent pointer, so 0 is an array the type
- * has not got.  One word, so a layout takes it in a load.
- */
-struct ma_type_layout {
-	unsigned char slot;
-	unsigned char pivot;
-	unsigned char gap;
-	unsigned char mark;
-	unsigned char meta;
-	unsigned char pivots;
-	bool is32;
-	unsigned char type;
-};
-
-#define MA_OFFSET(member)	offsetof(struct maple_node, member)
-#define MA_TYPE_LAYOUT(t, n, w, ...) [t] = {				\
-	.pivots = n, .is32 = (w) == 32, .type = t, __VA_ARGS__		\
-}
-#define MA_RANGE_ARRAYS(l)	.slot = MA_OFFSET(l.slot),		\
-	.pivot = MA_OFFSET(l.pivot), .meta = MA_OFFSET(l.meta)
-#define MA_ARANGE_ARRAYS(l)	MA_RANGE_ARRAYS(l), .gap = MA_OFFSET(l.gap)
-#define MA_MRANGE_ARRAYS(l)	MA_RANGE_ARRAYS(l), .mark = MA_OFFSET(l.mark)
-
-static const struct ma_type_layout mt_layouts[] = {
-	MA_TYPE_LAYOUT(maple_leaf_64, MAPLE_RANGE64_SLOTS - 1, 64,
-		       MA_RANGE_ARRAYS(mr64)),
-	MA_TYPE_LAYOUT(maple_range_64, MAPLE_RANGE64_SLOTS - 1, 64,
-		       MA_RANGE_ARRAYS(mr64)),
-	MA_TYPE_LAYOUT(maple_leaf_32, MAPLE_RANGE32_SLOTS - 1, 32,
-		       MA_RANGE_ARRAYS(mr32)),
-	MA_TYPE_LAYOUT(maple_range_32, MAPLE_RANGE32_SLOTS - 1, 32,
-		       MA_RANGE_ARRAYS(mr32)),
-	MA_TYPE_LAYOUT(maple_arange_64, MAPLE_ARANGE64_SLOTS - 1, 64,
-		       MA_ARANGE_ARRAYS(ma64)),
-	MA_TYPE_LAYOUT(maple_arange_32, MAPLE_ARANGE32_SLOTS - 1, 32,
-		       MA_ARANGE_ARRAYS(ma32)),
-	MA_TYPE_LAYOUT(maple_mleaf_64, MAPLE_MRANGE64_SLOTS - 1, 64,
-		       MA_MRANGE_ARRAYS(mm64)),
-	MA_TYPE_LAYOUT(maple_mrange_64, MAPLE_MRANGE64_SLOTS - 1, 64,
-		       MA_MRANGE_ARRAYS(mm64)),
-	MA_TYPE_LAYOUT(maple_mleaf_32, MAPLE_MRANGE32_SLOTS - 1, 32,
-		       MA_MRANGE_ARRAYS(mm32)),
-	MA_TYPE_LAYOUT(maple_mrange_32, MAPLE_MRANGE32_SLOTS - 1, 32,
-		       MA_MRANGE_ARRAYS(mm32)),
-	MA_TYPE_LAYOUT(maple_dense, 0, 64, .slot = MA_OFFSET(slot)),
-	/* The copy node is only ever a source; its metadata is never read. */
-	MA_TYPE_LAYOUT(maple_copy, 3, 64, .slot = MA_OFFSET(cp.slot),
-		       .pivot = MA_OFFSET(cp.pivot), .gap = MA_OFFSET(cp.gap),
-		       .mark = MA_OFFSET(cp.mark), .meta = MA_OFFSET(mr64.meta)),
-};
 
 /*
  * The arrays of one node, resolved from its type once, for a copy, a clear or
@@ -3061,7 +2913,7 @@ u64 node_copy(struct ma_state *mas, const struct ma_layout *s,
  * @l: The layout
  * @end: the first offset that is not used.
  */
-static inline void ma_finalise(const struct ma_layout *l, unsigned char end)
+static noinline void ma_finalise(const struct ma_layout *l, unsigned char end)
 {
 	unsigned char max_end = mt_slots[l->t.type];
 	unsigned char gap_slot;
