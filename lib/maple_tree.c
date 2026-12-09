@@ -4063,15 +4063,7 @@ static inline void mas_wr_walk_traverse(struct ma_wr_state *wr_mas)
 	wr_mas->mas->offset = 0;
 	wr_mas->mas->depth++;
 }
-/*
- * mas_wr_walk() - Walk the tree for a write.
- * @wr_mas: The maple write state
- *
- * Uses mas_slot_locked() and does not need to worry about dead nodes.
- *
- * Return: True if it's contained in a node, false on spanning write.
- */
-static bool mas_wr_walk(struct ma_wr_state *wr_mas)
+static noinline bool mas_wr_walk_other(struct ma_wr_state *wr_mas)
 {
 	struct ma_state *mas = wr_mas->mas;
 
@@ -4098,6 +4090,132 @@ static bool mas_wr_walk(struct ma_wr_state *wr_mas)
 		mas_wr_walk_traverse(wr_mas);
 	}
 
+	return true;
+}
+
+/*
+ * mas_wr_walk() - Walk the tree for a write.
+ * @wr_mas: The maple write state
+ *
+ * Uses mas_slot_locked() and does not need to worry about dead nodes.
+ *
+ * Return: True if it's contained in a node, false on spanning write.
+ */
+static __always_inline bool mas_wr_walk(struct ma_wr_state *wr_mas)
+{
+	struct ma_state *mas = wr_mas->mas;
+	struct maple_enode *enode;
+	struct maple_node *node;
+	void __rcu **slots;
+	void *piv;
+	enum maple_type type;
+	unsigned char count, offset, depth;
+	unsigned char vacant_h, suff_h;
+	u64 min, max, index, last, r_min, r_max;
+	bool is_leaf, span = false;
+
+	BUILD_BUG_ON(offsetof(struct maple_arange_32, pivot) !=
+		     offsetof(struct maple_range_32, pivot));
+	BUILD_BUG_ON(offsetof(struct maple_arange_64, pivot) !=
+		     offsetof(struct maple_range_64, pivot));
+
+	if (unlikely(!mt_is_alloc(mas->tree)))
+		return mas_wr_walk_other(wr_mas);
+
+	enode = mas->node;
+	min = mas->min;
+	max = mas->max;
+	index = mas->index;
+	last = mas->last;
+	offset = mas->offset;
+	depth = mas->depth;
+	vacant_h = wr_mas->vacant_height;
+	suff_h = wr_mas->sufficient_height;
+
+	while (true) {
+		node = mte_to_node(enode);
+		type = mte_node_type(enode);
+		is_leaf = ma_is_leaf(type);
+		if (node_is_32b(type)) {
+			u32 *pivots = node->mr32.pivot;
+
+			if (is_leaf) {
+				count = ma_data_end32(node, maple_leaf_32,
+						      pivots, max);
+				slots = node->mr32.slot;
+			} else {
+				count = node->ma32.meta.end;
+				slots = node->ma32.slot;
+			}
+
+			while (offset < count && index > pivots[offset])
+				offset++;
+			r_max = offset < count ? pivots[offset] : max;
+			r_min = offset ? (u64)pivots[offset - 1] + 1 : min;
+			piv = pivots;
+		} else {
+			u64 *pivots = node->mr64.pivot;
+
+			if (is_leaf) {
+				count = ma_data_end64(node, maple_leaf_64,
+						      pivots, max);
+				slots = node->mr64.slot;
+			} else {
+				count = node->ma64.meta.end;
+				slots = node->ma64.slot;
+			}
+
+			while (offset < count && index > pivots[offset])
+				offset++;
+			r_max = offset < count ? pivots[offset] : max;
+			r_min = offset ? pivots[offset - 1] + 1 : min;
+			piv = pivots;
+		}
+
+		if (unlikely(last > (is_leaf ? max : r_max))) {
+			span = true;
+			break;
+		}
+
+		if (is_leaf)
+			break;
+
+		if (count < mt_slots[type] - 1)
+			vacant_h = depth + 1;
+		if (ma_is_root(node)) {
+			if (count > 2)
+				suff_h = 1;
+		} else if (count > mt_min_slots[type] + 1) {
+			suff_h = depth + 1;
+		}
+
+		enode = mas_slot_locked(mas, slots, offset);
+		min = r_min;
+		max = r_max;
+		offset = 0;
+		depth++;
+	}
+
+	mas->node = enode;
+	mas->min = min;
+	mas->max = max;
+	mas->offset = offset;
+	mas->end = count;
+	mas->depth = depth;
+	wr_mas->type = type;
+	wr_mas->node = node;
+	wr_mas->slots = slots;
+	wr_mas->pivots = piv;
+	wr_mas->r_min = r_min;
+	wr_mas->r_max = r_max;
+	wr_mas->offset_end = offset;
+	wr_mas->vacant_height = vacant_h;
+	wr_mas->sufficient_height = suff_h;
+	if (unlikely(span)) {
+		trace_ma_write(TP_FCT, mas, r_max, wr_mas->entry);
+		return false;
+	}
+	wr_mas->content = mas_slot_locked(mas, slots, offset);
 	return true;
 }
 
@@ -5582,7 +5700,7 @@ static noinline bool mas_prev_rewalk_ceiling(struct ma_state *mas, u64 min,
  * ma_none.
  * Return: 1 if the node is dead, 0 otherwise.
  */
-static int mas_prev_node(struct ma_state *mas, u64 min)
+static noinline int mas_prev_node(struct ma_state *mas, u64 min)
 {
 	enum maple_type mt;
 	int offset, level;
@@ -5762,7 +5880,7 @@ dead:
  * overflowed.
  * Return: 1 on dead node, 0 otherwise.
  */
-static int mas_next_node(struct ma_state *mas, struct maple_node *node,
+static noinline int mas_next_node(struct ma_state *mas, struct maple_node *node,
 		u64 max)
 {
 	u64 min;
