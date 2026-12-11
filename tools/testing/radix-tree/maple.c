@@ -571,10 +571,7 @@ static noinline void __init check_erase_testset(struct maple_tree *mt)
 	check_load(mt, 999, NULL);
 	check_load(mt, 1001, NULL);
 	erase_check_load(mt, 4);
-	if (mt_in_rcu(mt))
-		MT_BUG_ON(mt, root_node == mt->ma_root);
-	else
-		MT_BUG_ON(mt, root_node != mt->ma_root);
+	MT_BUG_ON(mt, root_node != mt->ma_root);
 
 	/* Should not have split. */
 	MT_BUG_ON(mt, !mte_is_leaf(mt->ma_root));
@@ -38740,7 +38737,8 @@ static unsigned long expected_prealloc(struct ma_wr_state *wr_mas, void *entry)
 			return (height - wr_mas->sufficient_height) * 2 + 1;
 		return delta * 2 + 1;
 	case wr_node_store:
-		return mt_in_rcu(mas->tree) ? 1 : 0;
+		return (mt_in_rcu(mas->tree) &&
+			!ma_wr_can_inplace_rcu(wr_mas, mas_wr_new_end(wr_mas))) ? 1 : 0;
 	case wr_new_root:
 		return entry ? 1 : 0;
 	case wr_store_root:
@@ -38938,6 +38936,9 @@ static noinline void __init check_prealloc(struct maple_tree *mt)
 	allocated = mas_allocated(&mas);
 	MT_BUG_ON(mt, allocated != 0);
 	mas.last = 809; /* Node store */
+	if (ma_leaf_has_seq(mas_mn(&mas), mas_node_type(&mas, mas.node)))
+		ma_meta(mas_mn(&mas), mas_node_type(&mas, mas.node))->seq =
+			MA_SEQ_MAX;
 	MT_BUG_ON(mt, mas_preallocate(&mas, ptr, GFP_KERNEL) != 0);
 	allocated = mas_allocated(&mas);
 	MT_BUG_ON(mt, allocated != 1);
@@ -39470,6 +39471,19 @@ static void nomem_erase_unsuff_cb(void *priv)
  * Test recomputing wr_mas vacant_height and sufficient_height after
  * mas_nomem() drops the tree lock.
  */
+static noinline void __init set_leaf_seq_max(struct maple_tree *mt,
+					     unsigned long index)
+{
+	MA_STATE(m, mt, index, index);
+
+	mas_lock(&m);
+	mas_walk(&m);
+	if (ma_leaf_has_seq(mas_mn(&m), mas_node_type(&m, m.node)))
+		ma_meta(mas_mn(&m), mas_node_type(&m, m.node))->seq =
+			MA_SEQ_MAX;
+	mas_unlock(&m);
+}
+
 static noinline void __init check_nomem_heights(void)
 {
 	struct maple_tree tree;
@@ -39578,6 +39592,7 @@ static noinline void __init check_nomem_heights(void)
 						   xa_mk_value(k + 1),
 						   GFP_KERNEL));
 	mt_set_in_rcu(&tree);
+	set_leaf_seq_max(&tree, k_erase_target * 20 + 10);
 
 	ctx.fill_count = k_e;
 	ctx.ran = false;
@@ -40345,12 +40360,15 @@ static void writer2(void *maple_tree)
 static void check_nomem_writer_race(struct maple_tree *mt)
 {
 	MA_STATE(mas, mt, 0, 5);
+	unsigned long i;
 
 	mt_set_non_kernel(0);
-	/* setup root with 2 values with NULL in between */
 	mtree_store_range(mt, 0, 5, xa_mk_value(0xA), GFP_KERNEL);
 	mtree_store_range(mt, 6, 10, NULL, GFP_KERNEL);
 	mtree_store_range(mt, 11, 15, xa_mk_value(0xB), GFP_KERNEL);
+	for (i = 0; i < (mt_pivots[maple_leaf_32] - 3) / 2; i++)
+		mtree_store_range(mt, 20 + i * 10, 24 + i * 10,
+				  xa_mk_value(0x10 + i), GFP_KERNEL);
 
 	/* setup writer 2 that will trigger the race condition */
 	mt_set_private(mt);

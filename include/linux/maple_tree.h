@@ -85,13 +85,35 @@
 
 /*
  * This metadata is used to optimize the gap updating code and in reverse
- * searching for gaps or any other code that needs to find the end of the data.
+ * searching for gaps or any other code that needs to find the end of the data,
+ * and on leaves tracks RCU in-place updates via seq and collide.
  */
 struct maple_metadata {
 	unsigned char gap;	/* offset of largest gap */
 	unsigned char end;	/* end of data */
-	unsigned char pad[sizeof(void *) - 2];
+#ifdef CONFIG_64BIT
+	unsigned char collide;	/* RCU reader collision flag */
+	unsigned char mod_pad;	/* align seq_mod to 4-byte boundary */
+	/* Atomic (seq, mod_start) word so readers never see torn mod_start. */
+	union {
+		struct {
+			u16 seq;		/* RCU in-place sequence */
+			unsigned char mod_start;/* lowest modified slot */
+			unsigned char seq_pad;	/* pad u32 seq_mod to 4 bytes */
+		};
+		u32 seq_mod;		/* atomic (seq, mod_start) pair */
+	};
+#else
+	union {
+		struct {
+			unsigned char seq;	/* RCU in-place leaf update sequence */
+			unsigned char collide;	/* RCU reader collision flag */
+		};
+		u16 seq_mod;		/* Used for single write */
+	};
+#endif
 };
+static_assert(sizeof(struct maple_metadata) == sizeof(void *));
 
 /*
  * Leaf nodes do not store pointers to nodes, they store user data.  Users may
@@ -688,6 +710,7 @@ struct ma_state {
 	unsigned char end;		/* The end of the node */
 	bool root_64b;			/* Root holds 64-bit pivots */
 	unsigned char tree_type;	/* The tree's secondary storage bits */
+	u16 seq;			/* Leaf meta.seq observed on entry */
 	enum store_type store_type;	/* The type of store needed for this operation */
 #ifdef CONFIG_LOCKDEP
 	u32 ld_seq;
