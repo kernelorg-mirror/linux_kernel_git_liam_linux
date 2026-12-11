@@ -40283,9 +40283,8 @@ static inline void check_spanning_store_height(struct maple_tree *mt,
 	}
 
 	if (range) {
-		/* 32 bit higher branching factor. */
 		first = 90 * (range + 1);
-		last = (MAPLE_32BIT ? 155 : 140) * (range + 1) + range;
+		last = (MAPLE_32BIT ? 185 : 170) * (range + 1) + range;
 	} else {
 		first = 90;
 		last = index - 90;

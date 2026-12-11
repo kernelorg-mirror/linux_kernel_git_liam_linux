@@ -4562,7 +4562,7 @@ static noinline bool dst_size_wide(struct maple_copy *cp, struct ma_state *mas,
  */
 static inline
 void dst_setup(struct maple_copy *cp, struct ma_state *mas, enum maple_type mt,
-		u64 min, bool erase)
+		u64 min, bool erase, bool merging)
 {
 	enum maple_type mt64, mt32;
 	unsigned char lead32, trail32;
@@ -4594,6 +4594,21 @@ void dst_setup(struct maple_copy *cp, struct ma_state *mas, enum maple_type mt,
 	}
 
 	if (cp->data <= mt_slots[mt]) {
+		unsigned char keep_min = erase ?
+			(ma_is_leaf(mt) ? mt_pivots[mt] : mt_slots[mt]) :
+			2 * (mt_min_slots[mt] + 1);
+
+		if (merging && cp->data >= keep_min) {
+			cp->split = (cp->data - 1) / 2;
+			cp->d_count = 2;
+			if (ma_is_leaf(mt) && cp->split > mt_min_slots[mt] &&
+			    cp->data - cp->split < mt_slots[mt] &&
+			    (cp_data_null(cp, mas->tree, cp->split) ||
+			     (mt == mt64 &&
+			      cp_data_null(cp, mas->tree, cp->split + 1))))
+				cp->split--;
+			goto node_setup;
+		}
 		cp->split = cp->data - 1;
 		cp->d_count = 1;
 		if (!min && !mas->root_64b &&
@@ -4637,14 +4652,19 @@ void dst_setup(struct maple_copy *cp, struct ma_state *mas, enum maple_type mt,
 		 * NULL in the right leaf too so growing up into the gap stays
 		 * in-leaf without packing the right node full.
 		 */
-		if (cp->data - cp->split < mt_slots[mt] &&
-		    cp_data_null(cp, mas->tree, cp->split)) {
-			if (mt == mt64 && ma_is_leaf(mt) &&
-			    cp->split >= mt_min_slots[mt] + 2 &&
-			    cp->data - (cp->split - 1) < mt_slots[mt])
-				cp->split -= 2;
-			else
+		if (cp->data - cp->split < mt_slots[mt]) {
+			if (cp_data_null(cp, mas->tree, cp->split)) {
+				if (mt == mt64 && ma_is_leaf(mt) &&
+				    cp->split >= mt_min_slots[mt] + 2 &&
+				    cp->data - (cp->split - 1) < mt_slots[mt])
+					cp->split -= 2;
+				else
+					cp->split--;
+			} else if (mt == mt64 && ma_is_leaf(mt) &&
+				   cp->split > mt_min_slots[mt] &&
+				   cp_data_null(cp, mas->tree, cp->split + 1)) {
 				cp->split--;
+			}
 		}
 		goto node_setup;
 	}
@@ -5072,7 +5092,8 @@ static inline void cp_size(struct maple_copy *cp, struct ma_wr_state *wr_mas,
 	struct ma_state *mas = wr_mas->mas;
 
 	multi_src_setup(cp, wr_mas, wr_mas, sib);
-	dst_setup(cp, mas, wr_mas->type, cp_data_min(mas, sib), !wr_mas->entry);
+	dst_setup(cp, mas, wr_mas->type, cp_data_min(mas, sib), !wr_mas->entry,
+		  sib->end != 0);
 }
 
 static inline bool cp_is_new_root(struct maple_copy *cp, struct ma_state *mas)
@@ -5093,7 +5114,7 @@ static inline bool cp_is_new_root(struct maple_copy *cp, struct ma_state *mas)
 		cp->s_count = 0;
 		init_cp_src(cp);
 		/* A new root is born to the width of its data. */
-		dst_setup(cp, mas, mt, cp->min, false);
+		dst_setup(cp, mas, mt, cp->min, false, false);
 		mt = cp->dst[0].mt;
 		cp->dst[0].node = ma_mnode_ptr(mas_pop_node(mas));
 		ma_layout_of(&sl, cp->src[0].node, maple_copy);
@@ -6124,7 +6145,8 @@ static void mas_wr_spanning_store(struct ma_wr_state *wr_mas)
 		spanning_data(&cp, wr_mas, &r_wr_mas, &sib);
 		multi_src_setup(&cp, wr_mas, &r_wr_mas, &sib);
 		dst_setup(&cp, mas, wr_mas->type, cp_data_min(mas, &sib),
-			  !wr_mas->entry);
+			  !wr_mas->entry,
+			  sib.end != 0 || mas_mn(wr_mas->mas) != mas_mn(&r_mas));
 		cp_data_write(&cp, mas, cp_data_min(mas, &sib));
 	} while (spanning_ascend(&cp, mas, wr_mas, &r_wr_mas, &sib));
 
@@ -7324,7 +7346,7 @@ static noinline void mas_wr_rebalance_span(struct maple_copy *cp,
 	cp_data_calc(cp, wr_mas, &r_wr_mas);
 	sib->end = 0;
 	multi_src_setup(cp, wr_mas, &r_wr_mas, sib);
-	dst_setup(cp, mas, wr_mas->type, mas->min, !wr_mas->entry);
+	dst_setup(cp, mas, wr_mas->type, mas->min, !wr_mas->entry, true);
 	cp_data_write(cp, mas, mas->min);
 	*sib = r_mas;
 }
