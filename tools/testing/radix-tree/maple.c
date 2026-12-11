@@ -35133,11 +35133,1189 @@ static noinline void run_check_rcu_slot_store_pivots(struct maple_tree *mt)
 	mtree_destroy(mt);
 }
 
+struct rcu_slot_marks_test {
+	struct maple_tree *mt;
+	struct maple_tree *mt_gap;
+	bool stop;
+};
+
+static void rcu_check_marks_find(struct rcu_slot_marks_test *test)
+{
+	MA_STATE(mas, test->mt, 0, 0);
+	bool saw_12 = false;
+	void *e;
+
+	rcu_read_lock();
+	e = mas_find_marked(&mas, 25, MT_MARK_0);
+	while (e) {
+		RCU_MT_BUG_ON(test, mas.index > mas.last);
+		if (mas.index <= 12 && mas.last >= 12)
+			saw_12 = true;
+		e = mas_find_marked(&mas, 25, MT_MARK_0);
+	}
+	rcu_read_unlock();
+	RCU_MT_BUG_ON(test, !saw_12);
+}
+
+static void rcu_check_marks_find_rev(struct rcu_slot_marks_test *test)
+{
+	MA_STATE(mas, test->mt, 25, 25);
+	bool saw_12 = false;
+	void *e;
+
+	rcu_read_lock();
+	e = mas_find_marked_rev(&mas, 0, MT_MARK_0);
+	while (e) {
+		RCU_MT_BUG_ON(test, mas.index > mas.last);
+		if (mas.index <= 12 && mas.last >= 12)
+			saw_12 = true;
+		e = mas_find_marked_rev(&mas, 0, MT_MARK_0);
+	}
+	rcu_read_unlock();
+	RCU_MT_BUG_ON(test, !saw_12);
+}
+
+static void rcu_check_marks_for_each(struct rcu_slot_marks_test *test)
+{
+	MA_STATE(mas, test->mt, 0, 0);
+	unsigned long prev_last = 0;
+	bool first = true;
+	void *e;
+
+	rcu_read_lock();
+	mas_for_each(&mas, e, 25) {
+		RCU_MT_BUG_ON(test, mas.index > mas.last || !e);
+		RCU_MT_BUG_ON(test, !first && mas.last <= prev_last);
+		prev_last = mas.last;
+		first = false;
+	}
+	rcu_read_unlock();
+}
+
+static void rcu_check_marks_walk_prev(struct rcu_slot_marks_test *test)
+{
+	MA_STATE(mas, test->mt, 25, 25);
+	unsigned long prev_index = 26;
+	void *e;
+
+	rcu_read_lock();
+	e = mas_walk(&mas);
+	while (e) {
+		RCU_MT_BUG_ON(test, mas.index > mas.last ||
+				    mas.index >= prev_index);
+		prev_index = mas.index;
+		if (!mas.index)
+			break;
+		e = mas_prev(&mas, 0);
+	}
+	rcu_read_unlock();
+}
+
+static void *rcu_slot_store_marks_reader(void *ptr)
+{
+	struct rcu_slot_marks_test *test = ptr;
+
+	rcu_register_thread();
+	while (!READ_ONCE(test->stop)) {
+		unsigned long idx;
+		void *e;
+
+		RCU_MT_BUG_ON(test, !mtree_get_mark(test->mt, 12, MT_MARK_0));
+
+		idx = 12;
+		e = mt_find_marked(test->mt, &idx, 12, MT_MARK_0);
+		RCU_MT_BUG_ON(test, !e || idx <= 12);
+
+		rcu_check_marks_find(test);
+		rcu_check_marks_find_rev(test);
+		rcu_check_marks_for_each(test);
+		rcu_check_marks_walk_prev(test);
+
+		idx = 9;
+		e = mt_find(test->mt_gap, &idx, 25);
+		RCU_MT_BUG_ON(test, !e || idx <= 9);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *rcu_slot_store_gap_writer(void *ptr)
+{
+	struct rcu_slot_marks_test *test = ptr;
+
+	rcu_register_thread();
+	while (!READ_ONCE(test->stop)) {
+		MA_STATE(mas, test->mt_gap, 0, 0);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 4, 20);
+		mas_store_gfp(&mas, xa_mk_value(0x22), GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 7, 25);
+		mas_store_gfp(&mas, xa_mk_value(0x33), GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 0, 10);
+		mas_store_gfp(&mas, NULL, GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 11, 20);
+		mas_store_gfp(&mas, xa_mk_value(0x22), GFP_KERNEL);
+		mas_unlock(&mas);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static noinline void run_check_rcu_slot_store_marks(struct maple_tree *mt)
+{
+	struct maple_tree mt_gap;
+	struct rcu_slot_marks_test test = {
+		.mt = mt,
+		.mt_gap = &mt_gap,
+		.stop = false,
+	};
+	pthread_t readers[4], gap_writer;
+	bool saw_slot_store = false;
+	int i;
+
+	mt_init_flags(mt, MT_FLAGS_MARKS | MT_FLAGS_USE_RCU);
+	MT_BUG_ON(mt, mtree_store_range(mt, 0, 5, xa_mk_value(0x11),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range(mt, 6, 15, xa_mk_value(0x22),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range(mt, 16, 25, xa_mk_value(0x33),
+					GFP_KERNEL));
+	for (i = 0; i < 8; i++)
+		MT_BUG_ON(mt, mtree_store_range(mt, 30 + i * 10,
+						30 + i * 10 + 4,
+						xa_mk_value(0x100 + i),
+						GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_set_mark(mt, 12, MT_MARK_0));
+	mt_set_in_rcu(mt);
+
+	mt_init_flags(&mt_gap, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
+	MT_BUG_ON(&mt_gap, mtree_store_range(&mt_gap, 11, 20,
+					     xa_mk_value(0x22), GFP_KERNEL));
+	MT_BUG_ON(&mt_gap, mtree_store_range(&mt_gap, 21, 25,
+					     xa_mk_value(0x33), GFP_KERNEL));
+	for (i = 0; i < 8; i++)
+		MT_BUG_ON(&mt_gap, mtree_store_range(&mt_gap, 30 + i * 10,
+						     30 + i * 10 + 4,
+						     xa_mk_value(0x100 + i),
+						     GFP_KERNEL));
+	mt_set_in_rcu(&mt_gap);
+
+	if (pthread_create(&gap_writer, NULL, rcu_slot_store_gap_writer,
+			   &test)) {
+		perror("creating gap writer thread");
+		exit(1);
+	}
+	for (i = 0; i < ARRAY_SIZE(readers); i++) {
+		if (pthread_create(&readers[i], NULL,
+				   rcu_slot_store_marks_reader, &test)) {
+			perror("creating reader thread");
+			exit(1);
+		}
+	}
+
+	for (i = 0; i < 40000 && !READ_ONCE(test.stop); i++) {
+		MA_STATE(mas, mt, 0, 12);
+
+		mas_lock(&mas);
+		mas_store_gfp(&mas, xa_mk_value(0x11), GFP_KERNEL);
+		if (mas.store_type == wr_slot_store)
+			saw_slot_store = true;
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 6, 15);
+		mas_store_gfp(&mas, xa_mk_value(0x22), GFP_KERNEL);
+		mas_set(&mas, 0);
+		mas_clear_mark(&mas, MT_MARK_0);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 6, 20);
+		mas_store_gfp(&mas, xa_mk_value(0x22), GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 0, 17);
+		mas_store_gfp(&mas, xa_mk_value(0x11), GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 6, 20);
+		mas_store_gfp(&mas, xa_mk_value(0x22), GFP_KERNEL);
+		mas_set(&mas, 0);
+		mas_clear_mark(&mas, MT_MARK_0);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 14, 25);
+		mas_store_gfp(&mas, xa_mk_value(0x33), GFP_KERNEL);
+		mas_set(&mas, 22);
+		mas_clear_mark(&mas, MT_MARK_0);
+		mas_unlock(&mas);
+	}
+
+	WRITE_ONCE(test.stop, true);
+	pthread_join(gap_writer, NULL);
+	for (i = 0; i < ARRAY_SIZE(readers); i++)
+		pthread_join(readers[i], NULL);
+
+	MT_BUG_ON(mt, !saw_slot_store);
+	mt_validate(mt);
+	mt_validate(&mt_gap);
+	rcu_barrier();
+	mtree_destroy(mt);
+	mtree_destroy(&mt_gap);
+}
+
+struct rcu_dead_bounds_test {
+	struct maple_tree *mt;
+	struct maple_tree *mt_next;
+	bool stop;
+};
+
+static void rcu_check_dead_prev(struct rcu_dead_bounds_test *test)
+{
+	MA_STATE(mas, test->mt, 120, 120);
+	void *e;
+
+	rcu_read_lock();
+	mas_walk(&mas);
+	if (mas_is_active(&mas) && mas.index > 100) {
+		e = mas_prev(&mas, 100);
+		if (e)
+			RCU_MT_BUG_ON(test, mas.last < 100);
+	}
+	rcu_read_unlock();
+}
+
+static void rcu_check_dead_prev_range(struct rcu_dead_bounds_test *test)
+{
+	MA_STATE(mas, test->mt, 120, 120);
+
+	rcu_read_lock();
+	mas_walk(&mas);
+	if (mas_is_active(&mas) && mas.index > 100) {
+		mas_prev_range(&mas, 100);
+		if (mas_is_active(&mas))
+			RCU_MT_BUG_ON(test, mas.last < 100);
+	}
+	rcu_read_unlock();
+}
+
+static void rcu_check_dead_find_rev(struct rcu_dead_bounds_test *test)
+{
+	MA_STATE(mas, test->mt, 119, 119);
+	void *e;
+
+	rcu_read_lock();
+	e = mas_find_rev(&mas, 100);
+	if (e)
+		RCU_MT_BUG_ON(test, mas.last < 100);
+	rcu_read_unlock();
+}
+
+static void rcu_check_dead_next(struct rcu_dead_bounds_test *test)
+{
+	MA_STATE(mas, test->mt_next, 50, 50);
+	void *e;
+
+	rcu_read_lock();
+	mas_walk(&mas);
+	if (mas_is_active(&mas) && mas.last < 100) {
+		e = mas_next(&mas, 100);
+		if (e)
+			RCU_MT_BUG_ON(test, mas.index > 100);
+	}
+	rcu_read_unlock();
+}
+
+static void rcu_check_dead_next_range(struct rcu_dead_bounds_test *test)
+{
+	MA_STATE(mas, test->mt_next, 50, 50);
+
+	rcu_read_lock();
+	mas_walk(&mas);
+	if (mas_is_active(&mas) && mas.last < 100) {
+		mas_next_range(&mas, 100);
+		if (mas_is_active(&mas))
+			RCU_MT_BUG_ON(test, mas.index > 100);
+	}
+	rcu_read_unlock();
+}
+
+static void rcu_check_dead_find(struct rcu_dead_bounds_test *test)
+{
+	MA_STATE(mas, test->mt_next, 81, 81);
+	void *e;
+
+	rcu_read_lock();
+	e = mas_find(&mas, 100);
+	if (e)
+		RCU_MT_BUG_ON(test, mas.index > 100);
+	rcu_read_unlock();
+}
+
+static void *rcu_dead_bounds_reader(void *ptr)
+{
+	struct rcu_dead_bounds_test *test = ptr;
+
+	rcu_register_thread();
+	while (!READ_ONCE(test->stop)) {
+		rcu_check_dead_prev(test);
+		rcu_check_dead_prev_range(test);
+		rcu_check_dead_find_rev(test);
+		rcu_check_dead_next(test);
+		rcu_check_dead_next_range(test);
+		rcu_check_dead_find(test);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static void *rcu_dead_bounds_next_writer(void *ptr)
+{
+	struct rcu_dead_bounds_test *test = ptr;
+	int i;
+
+	rcu_register_thread();
+	for (i = 0; i < 20000 && !READ_ONCE(test->stop); i++) {
+		MA_STATE(mas, test->mt_next, 50, 120);
+
+		mas_lock(&mas);
+		mas_store_gfp(&mas, xa_mk_value(0x11), GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 110, 150);
+		mas_store_gfp(&mas, xa_mk_value(0x23), GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 81, 109);
+		mas_store_gfp(&mas, NULL, GFP_KERNEL);
+		mas_set_range(&mas, 110, 150);
+		mas_store_gfp(&mas, xa_mk_value(0x22), GFP_KERNEL);
+		mas_unlock(&mas);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+static noinline void run_check_rcu_dead_bounds(struct maple_tree *mt)
+{
+	struct maple_tree mt_next;
+	struct rcu_dead_bounds_test test = {
+		.mt = mt,
+		.mt_next = &mt_next,
+		.stop = false,
+	};
+	pthread_t readers[4], next_writer;
+	int i;
+
+	mt_init_flags(mt, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
+	mt_init_flags(&mt_next, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
+
+	mtree_store_range(mt, 0, 49, xa_mk_value(0x10), GFP_KERNEL);
+	mtree_store_range(mt, 50, 90, xa_mk_value(0x22), GFP_KERNEL);
+	mtree_store_range(mt, 120, 150, xa_mk_value(0x11), GFP_KERNEL);
+	mtree_store_range(mt, 151, 200, xa_mk_value(0x30), GFP_KERNEL);
+
+	mtree_store_range(&mt_next, 0, 49, xa_mk_value(0x10), GFP_KERNEL);
+	mtree_store_range(&mt_next, 50, 80, xa_mk_value(0x11), GFP_KERNEL);
+	mtree_store_range(&mt_next, 110, 150, xa_mk_value(0x22), GFP_KERNEL);
+	mtree_store_range(&mt_next, 151, 200, xa_mk_value(0x30), GFP_KERNEL);
+
+	if (pthread_create(&next_writer, NULL, rcu_dead_bounds_next_writer, &test)) {
+		perror("creating next writer thread");
+		exit(1);
+	}
+	for (i = 0; i < ARRAY_SIZE(readers); i++) {
+		if (pthread_create(&readers[i], NULL, rcu_dead_bounds_reader, &test)) {
+			perror("creating reader thread");
+			exit(1);
+		}
+	}
+
+	for (i = 0; i < 20000; i++) {
+		MA_STATE(mas, mt, 80, 150);
+
+		mas_lock(&mas);
+		mas_store_gfp(&mas, xa_mk_value(0x11), GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 50, 90);
+		mas_store_gfp(&mas, xa_mk_value(0x23), GFP_KERNEL);
+		mas_unlock(&mas);
+
+		mas_lock(&mas);
+		mas_set_range(&mas, 91, 119);
+		mas_store_gfp(&mas, NULL, GFP_KERNEL);
+		mas_set_range(&mas, 50, 90);
+		mas_store_gfp(&mas, xa_mk_value(0x22), GFP_KERNEL);
+		mas_unlock(&mas);
+	}
+
+	WRITE_ONCE(test.stop, true);
+	pthread_join(next_writer, NULL);
+	for (i = 0; i < ARRAY_SIZE(readers); i++)
+		pthread_join(readers[i], NULL);
+
+	mt_validate(mt);
+	mt_validate(&mt_next);
+	rcu_barrier();
+	mtree_destroy(mt);
+	mtree_destroy(&mt_next);
+}
+
+struct rcu_slot_exact_test {
+	struct maple_tree *mt;
+	bool stop;
+};
+
+static void rcu_check_exact_walk(struct rcu_slot_exact_test *test,
+				 void *a, void *c)
+{
+	MA_STATE(mas, test->mt, 80, 80);
+	void *e;
+
+	rcu_read_lock();
+	e = mas_walk(&mas);
+	RCU_MT_BUG_ON(test, e != a && e != c);
+	if (e == a)
+		RCU_MT_BUG_ON(test, mas.index != 50 || mas.last != 90);
+	else if (e == c)
+		RCU_MT_BUG_ON(test, mas.index != 70 || mas.last != 150);
+	rcu_read_unlock();
+}
+
+static void rcu_check_exact_next(struct rcu_slot_exact_test *test,
+				 void *a, void *b)
+{
+	MA_STATE(mas, test->mt, 0, 0);
+	void *e;
+
+	rcu_read_lock();
+	mas_walk(&mas);
+	e = mas_next(&mas, 200);
+	if (e == b)
+		RCU_MT_BUG_ON(test, mas.last != 69);
+	else if (e == a)
+		RCU_MT_BUG_ON(test, mas.last != 69 && mas.last != 90);
+	rcu_read_unlock();
+}
+
+static void *rcu_slot_exact_reader(void *ptr)
+{
+	struct rcu_slot_exact_test *test = ptr;
+	void *a = xa_mk_value(0x11);
+	void *b = xa_mk_value(0x22);
+	void *c = xa_mk_value(0x33);
+
+	rcu_register_thread();
+	while (!READ_ONCE(test->stop)) {
+		void *e;
+
+		/*
+		 * Index 80 transitions strictly between A ([50, 90]) and
+		 * C ([70, 150]); it never holds B ([50, 69]) or NULL.
+		 */
+		rcu_read_lock();
+		e = mtree_load(test->mt, 80);
+		RCU_MT_BUG_ON(test, e != a && e != c);
+		rcu_read_unlock();
+
+		rcu_check_exact_walk(test, a, c);
+		rcu_check_exact_next(test, a, b);
+	}
+	rcu_unregister_thread();
+	return NULL;
+}
+
+/*
+ * Test clearing ancestor marks across mas_wmb_replace() and resuming
+ * mas_find_marked() past U32_MAX after root promotion.
+ */
+static noinline void check_mark_ancestor_and_pause(struct maple_tree *mt)
+{
+	MA_STATE(mas, mt, 0, 0);
+	u64 hi = (u64)U32_MAX + 1;
+	int i;
+
+	mt_init_flags(mt, MT_FLAGS_MARKS);
+	for (i = 0; i < 600 || mt_height(mt) < 3; i++)
+		MT_BUG_ON(mt, mtree_store(mt, i, xa_mk_value(i + 1), GFP_KERNEL));
+	MT_BUG_ON(mt, mt_height(mt) < 3);
+	MT_BUG_ON(mt, mtree_set_mark(mt, 100, MT_MARK_0));
+	MT_BUG_ON(mt, !mt_marked(mt, MT_MARK_0));
+	MT_BUG_ON(mt, mtree_store_range(mt, 95, 130, NULL, GFP_KERNEL));
+	mt_validate(mt);
+	MT_BUG_ON(mt, mt_marked(mt, MT_MARK_0));
+	mtree_destroy(mt);
+
+	mt_init_flags(mt, MT_FLAGS_MARKS);
+	MT_BUG_ON(mt, mtree_store_range_u64(mt, U32_MAX - 5, U32_MAX,
+					    xa_mk_value(1), GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_set_mark_u64(mt, U32_MAX, MT_MARK_0));
+	mas_lock(&mas);
+	mas_set(&mas, 0);
+	MT_BUG_ON(mt, mas_find_marked(&mas, U64_MAX, MT_MARK_0) != xa_mk_value(1));
+	MT_BUG_ON(mt, mas.last != U32_MAX);
+	mas_pause(&mas);
+	mas_unlock(&mas);
+
+	MT_BUG_ON(mt, mtree_store_range_u64(mt, hi, hi + 10,
+					    xa_mk_value(2), GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_set_mark_u64(mt, hi, MT_MARK_0));
+
+	mas_lock(&mas);
+	MT_BUG_ON(mt, mas_find_marked(&mas, U64_MAX, MT_MARK_0) != xa_mk_value(2));
+	MT_BUG_ON(mt, mas.index != hi || mas.last != hi + 10);
+	mas_unlock(&mas);
+	mt_validate(mt);
+	mtree_destroy(mt);
+}
+
+static noinline void run_check_rcu_slot_exact_fit_one(struct maple_tree *mt,
+						      bool multi_level)
+{
+	struct rcu_slot_exact_test test = {
+		.mt = mt,
+		.stop = false,
+	};
+	void *a = xa_mk_value(0x11);
+	void *b = xa_mk_value(0x22);
+	void *c = xa_mk_value(0x33);
+	pthread_t readers[4];
+	int i;
+
+	mt_init_flags(mt, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
+	mtree_store_range(mt, 0, 49, xa_mk_value(0x10), GFP_KERNEL);
+	mtree_store_range(mt, 50, 90, a, GFP_KERNEL);
+	mtree_store_range(mt, 91, 150, c, GFP_KERNEL);
+	mtree_store_range(mt, 151, 200, xa_mk_value(0x40), GFP_KERNEL);
+	if (multi_level) {
+		for (i = 0; i < 40; i++)
+			mtree_store_range(mt, 210 + i * 10, 215 + i * 10,
+					  xa_mk_value(0x100 + i), GFP_KERNEL);
+		MT_BUG_ON(mt, mt_height(mt) < 2);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(readers); i++) {
+		if (pthread_create(&readers[i], NULL, rcu_slot_exact_reader, &test)) {
+			perror("creating reader thread");
+			exit(1);
+		}
+	}
+
+	for (i = 0; i < 50000; i++) {
+		MA_STATE(mas, mt, 70, 150);
+
+		mas_lock(&mas);
+		mas_store_gfp(&mas, c, GFP_KERNEL);
+		if (i > 0)
+			MT_BUG_ON(mt, mas.store_type != wr_slot_store &&
+				      mas.store_type != wr_node_store);
+
+		mas_set_range(&mas, 50, 69);
+		mas_store_gfp(&mas, b, GFP_KERNEL);
+		MT_BUG_ON(mt, mas.store_type != wr_exact_fit);
+
+		mas_set_range(&mas, 50, 69);
+		mas_store_gfp(&mas, a, GFP_KERNEL);
+		MT_BUG_ON(mt, mas.store_type != wr_exact_fit);
+
+		mas_set_range(&mas, 50, 90);
+		mas_store_gfp(&mas, a, GFP_KERNEL);
+		MT_BUG_ON(mt, mas.store_type != wr_slot_store &&
+			      mas.store_type != wr_node_store);
+		mas_unlock(&mas);
+	}
+
+	WRITE_ONCE(test.stop, true);
+	for (i = 0; i < ARRAY_SIZE(readers); i++)
+		pthread_join(readers[i], NULL);
+
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
+static noinline void run_check_rcu_slot_exact_fit(struct maple_tree *mt)
+{
+	run_check_rcu_slot_exact_fit_one(mt, false);
+	run_check_rcu_slot_exact_fit_one(mt, true);
+}
+
+enum rcu_collide_mode {
+	COLLIDE_LOAD,
+	COLLIDE_WALK,
+	COLLIDE_WALK_RESUME,
+	COLLIDE_PREV_END,
+	COLLIDE_NEXT_MARKED,
+	COLLIDE_PREV_MARKED,
+	COLLIDE_MT_MARKED,
+};
+
+enum rcu_collide_stage {
+	COLLIDE_STAGE_INIT,
+	COLLIDE_STAGE_READY,
+	COLLIDE_STAGE_DONE,
+};
+
+struct rcu_collide_ctx {
+	struct maple_tree *mt;
+	struct maple_node *leaf;
+	enum maple_type ltype;
+	enum rcu_collide_mode mode;
+	u64 walk_idx;
+	int stage;
+	bool ok;
+};
+
+static struct maple_node *rcu_collide_leaf_at(struct maple_tree *mt,
+		u64 index, enum maple_type *type, u64 *minp, u64 *maxp)
+{
+	MA_STATE(mas, mt, index, index);
+	struct maple_node *node;
+
+	mas_lock(&mas);
+	mas_walk(&mas);
+	MT_BUG_ON(mt, !mas_is_active(&mas) || !mte_is_leaf(mas.node));
+	node = mas_mn(&mas);
+	*type = mas_node_type(&mas, mas.node);
+	if (minp)
+		*minp = mas.min;
+	if (maxp)
+		*maxp = mas.max;
+	MT_BUG_ON(mt, !ma_leaf_has_seq(node, *type));
+	mas_unlock(&mas);
+	return node;
+}
+
+static void rcu_collide_setup_leaf(struct maple_tree *mt, bool marks)
+{
+	unsigned long flags = (marks ? MT_FLAGS_MARKS : MT_FLAGS_ALLOC_RANGE) |
+			      MT_FLAGS_USE_RCU;
+
+	mt_init_flags(mt, flags);
+	MT_BUG_ON(mt, mtree_store_range(mt, 0, 10, xa_mk_value(0x11),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range(mt, 11, 20, xa_mk_value(0x22),
+					GFP_KERNEL));
+	MT_BUG_ON(mt, mtree_store_range(mt, 21, 30, xa_mk_value(0x33),
+					GFP_KERNEL));
+	if (marks) {
+		MT_BUG_ON(mt, mtree_set_mark(mt, 5, MT_MARK_0));
+		MT_BUG_ON(mt, mtree_set_mark(mt, 25, MT_MARK_0));
+	}
+}
+
+static void rcu_collide_verify_retire(struct maple_tree *mt,
+		struct maple_node *old_node, u64 end_idx, void *val)
+{
+	MA_STATE(mas, mt, 0, end_idx);
+	struct maple_node *new_node;
+	struct maple_metadata *meta;
+	enum maple_type type;
+
+	mas_lock(&mas);
+	mas_store_gfp(&mas, val, GFP_KERNEL);
+	MT_BUG_ON(mt, mas.store_type != wr_node_store);
+	new_node = mas_mn(&mas);
+	type = mas_node_type(&mas, mas.node);
+	mas_unlock(&mas);
+
+	MT_BUG_ON(mt, new_node == old_node);
+	meta = ma_meta(new_node, type);
+	MT_BUG_ON(mt, meta->seq != 0 || meta->collide != 0);
+}
+
+static void rcu_collide_wait_odd(struct rcu_collide_ctx *ctx,
+		struct maple_metadata *meta)
+{
+	WRITE_ONCE(ctx->stage, COLLIDE_STAGE_READY);
+	while (!(READ_ONCE(meta->seq) & 1))
+		usleep(10);
+}
+
+static void *rcu_collide_reader_fn(void *ptr)
+{
+	struct rcu_collide_ctx *ctx = ptr;
+	MA_STATE(mas, ctx->mt, ctx->walk_idx, ctx->walk_idx);
+	struct maple_metadata *meta = ma_meta(ctx->leaf, ctx->ltype);
+	void *e = NULL;
+
+	rcu_register_thread();
+	rcu_read_lock();
+	switch (ctx->mode) {
+	case COLLIDE_LOAD:
+		rcu_collide_wait_odd(ctx, meta);
+		e = mtree_load(ctx->mt, 25);
+		ctx->ok = (e == xa_mk_value(0x33));
+		break;
+	case COLLIDE_WALK:
+		rcu_collide_wait_odd(ctx, meta);
+		e = mas_walk(&mas);
+		ctx->ok = (e == xa_mk_value(0x22) && mas.index == 11 &&
+			   mas.last == 20);
+		break;
+	case COLLIDE_WALK_RESUME:
+		rcu_collide_wait_odd(ctx, meta);
+		e = mas_walk(&mas);
+		ctx->ok = (e == xa_mk_value(0x33) && mas.index == 21 &&
+			   mas.last == 30);
+		break;
+	case COLLIDE_PREV_END:
+		mas_walk(&mas);
+		rcu_collide_wait_odd(ctx, meta);
+		e = mas_prev(&mas, 0);
+		ctx->ok = (e != NULL);
+		break;
+	case COLLIDE_NEXT_MARKED:
+		mas_walk(&mas);
+		rcu_collide_wait_odd(ctx, meta);
+		e = mas_find_marked(&mas, 100, MT_MARK_0);
+		ctx->ok = (e == xa_mk_value(0x33) && mas.index == 21);
+		break;
+	case COLLIDE_PREV_MARKED:
+		mas_walk(&mas);
+		rcu_collide_wait_odd(ctx, meta);
+		e = mas_find_marked_rev(&mas, 0, MT_MARK_0);
+		ctx->ok = (e == xa_mk_value(0x11) && mas.index == 0);
+		break;
+	case COLLIDE_MT_MARKED:
+		rcu_collide_wait_odd(ctx, meta);
+		ctx->ok = mt_marked(ctx->mt, MT_MARK_0);
+		break;
+	}
+	rcu_read_unlock();
+	rcu_unregister_thread();
+	WRITE_ONCE(ctx->stage, COLLIDE_STAGE_DONE);
+	return NULL;
+}
+
+static void rcu_mod_start_write(struct maple_metadata *meta, u16 seq,
+				unsigned char mod_start)
+{
+#ifdef CONFIG_64BIT
+	struct maple_metadata next = *meta;
+
+	next.seq = seq;
+	next.mod_start = mod_start;
+	smp_wmb();
+	WRITE_ONCE(meta->seq_mod, next.seq_mod);
+#else
+	smp_wmb();
+	WRITE_ONCE(meta->seq, seq);
+#endif
+}
+
+static void run_one_collide_mode(struct maple_tree *mt,
+		enum rcu_collide_mode mode, bool marks)
+{
+	struct rcu_collide_ctx ctx = { .mt = mt, .mode = mode };
+	struct maple_metadata *meta;
+	u64 max0 = 0;
+	u16 base_seq;
+	pthread_t th;
+	int i;
+
+	if (mode == COLLIDE_PREV_END) {
+		mt_init_flags(mt, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
+		for (i = 0; i < 40; i++)
+			MT_BUG_ON(mt, mtree_store_range(mt, i * 10, i * 10 + 4,
+							xa_mk_value(0x10 + i),
+							GFP_KERNEL));
+		/*
+		 * Sequential append packs leaf 0 full without a ~0 trailing
+		 * pivot; coalesce a few middle ranges so it carries meta.seq
+		 * and still has room for rcu_collide_verify_retire().
+		 */
+		MT_BUG_ON(mt, mtree_store_range(mt, 10, 34, xa_mk_value(0x11),
+						GFP_KERNEL));
+		MT_BUG_ON(mt, mt_height(mt) < 2);
+		ctx.leaf = rcu_collide_leaf_at(mt, 0, &ctx.ltype, NULL, &max0);
+		ctx.walk_idx = max0 + 1;
+	} else {
+		rcu_collide_setup_leaf(mt, marks);
+		ctx.leaf = rcu_collide_leaf_at(mt, 0, &ctx.ltype, NULL, NULL);
+		ctx.walk_idx = (mode == COLLIDE_WALK) ? 15 :
+			       (mode == COLLIDE_PREV_MARKED ? 25 : 5);
+	}
+
+	meta = ma_meta(ctx.leaf, ctx.ltype);
+	base_seq = READ_ONCE(meta->seq);
+	MT_BUG_ON(mt, (base_seq & 1) || base_seq >= MA_SEQ_MAX ||
+		      meta->collide != 0);
+
+	if (pthread_create(&th, NULL, rcu_collide_reader_fn, &ctx)) {
+		perror("creating collide reader");
+		exit(1);
+	}
+
+	while (READ_ONCE(ctx.stage) < COLLIDE_STAGE_READY)
+		usleep(10);
+
+	rcu_mod_start_write(meta, base_seq + 1, 0);
+
+	while (!READ_ONCE(meta->collide))
+		usleep(10);
+
+	rcu_mod_start_write(meta, base_seq + 2, 0);
+	pthread_join(th, NULL);
+	MT_BUG_ON(mt, !ctx.ok);
+	MT_BUG_ON(mt, meta->collide != 1);
+
+	rcu_collide_verify_retire(mt, ctx.leaf,
+				  mode == COLLIDE_PREV_END ? 2 : 14,
+				  xa_mk_value(0x11));
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
+static void run_check_rcu_rewalk_collide(struct maple_tree *mt, bool prev)
+{
+	MA_STATE(rmas, mt, prev ? 25 : 5, prev ? 25 : 5);
+	MA_STATE(wmas, mt, 0, 12);
+	struct maple_node *old_node;
+	enum maple_type type;
+	struct maple_metadata *meta;
+	u16 base_seq;
+	void *e;
+
+	rcu_collide_setup_leaf(mt, false);
+	old_node = rcu_collide_leaf_at(mt, 0, &type, NULL, NULL);
+	meta = ma_meta(old_node, type);
+	base_seq = READ_ONCE(meta->seq);
+
+	rcu_read_lock();
+	e = mas_walk(&rmas);
+	MT_BUG_ON(mt, e != xa_mk_value(prev ? 0x33 : 0x11));
+	MT_BUG_ON(mt, rmas.seq != base_seq);
+
+	/* Uncontended in-place store bumps seq without retiring old_node. */
+	mas_lock(&wmas);
+	mas_store_gfp(&wmas, xa_mk_value(0x11), GFP_KERNEL);
+	MT_BUG_ON(mt, wmas.store_type != wr_slot_store);
+	MT_BUG_ON(mt, mas_mn(&wmas) != old_node);
+	MT_BUG_ON(mt, meta->seq != base_seq + 2 || meta->collide != 0);
+	mas_unlock(&wmas);
+
+	e = prev ? mas_prev(&rmas, 0) : mas_next(&rmas, 100);
+	MT_BUG_ON(mt, e != xa_mk_value(0x22));
+	MT_BUG_ON(mt, READ_ONCE(meta->collide) != 1);
+	rcu_read_unlock();
+
+	rcu_collide_verify_retire(mt, old_node, 14, xa_mk_value(0x11));
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
+static void run_check_rcu_prealloc_collide(struct maple_tree *mt)
+{
+	MA_STATE(mas, mt, 0, 14);
+	struct maple_node *old_node;
+	struct maple_metadata *meta;
+	enum maple_type type;
+	u16 base_seq;
+
+	rcu_collide_setup_leaf(mt, false);
+	old_node = rcu_collide_leaf_at(mt, 0, &type, NULL, NULL);
+	meta = ma_meta(old_node, type);
+	base_seq = READ_ONCE(meta->seq);
+
+	mas_lock(&mas);
+	MT_BUG_ON(mt, mas_preallocate(&mas, xa_mk_value(0x11), GFP_KERNEL));
+	MT_BUG_ON(mt, mas.alloc || mas.sheaf || mas.node_request);
+	MT_BUG_ON(mt, mas.store_type != wr_slot_store);
+
+	/* Simulate a reader setting collide after mas_preallocate(). */
+	WRITE_ONCE(meta->collide, 1);
+	mas_store(&mas, xa_mk_value(0x11));
+	MT_BUG_ON(mt, mas_is_err(&mas));
+	MT_BUG_ON(mt, mas_mn(&mas) != old_node);
+	MT_BUG_ON(mt, meta->seq != base_seq + 2 || meta->collide != 1);
+	mas_destroy(&mas);
+	mas_unlock(&mas);
+
+	rcu_collide_verify_retire(mt, old_node, 10, xa_mk_value(0x11));
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
+static void run_check_rcu_dup_resets_collide(struct maple_tree *mt)
+{
+	struct maple_tree dup;
+	struct maple_node *node;
+	struct maple_metadata *meta;
+	enum maple_type type;
+
+	rcu_collide_setup_leaf(mt, false);
+	node = rcu_collide_leaf_at(mt, 0, &type, NULL, NULL);
+	meta = ma_meta(node, type);
+	meta->seq = 4;
+	meta->collide = 1;
+
+	mt_init_flags(&dup, MT_FLAGS_ALLOC_RANGE | MT_FLAGS_USE_RCU);
+	MT_BUG_ON(mt, mtree_dup(mt, &dup, GFP_KERNEL));
+	node = rcu_collide_leaf_at(&dup, 0, &type, NULL, NULL);
+	meta = ma_meta(node, type);
+	MT_BUG_ON(&dup, meta->seq != 0 || meta->collide != 0);
+	mt_validate(&dup);
+	rcu_barrier();
+	mtree_destroy(&dup);
+	mtree_destroy(mt);
+}
+
+#ifdef CONFIG_64BIT
+static void run_check_rcu_mod_start_bypass(struct maple_tree *mt)
+{
+	MA_STATE(rmas, mt, 15, 15);
+	MA_STATE(wmas, mt, 35, 40);
+	struct maple_node *node;
+	struct maple_metadata *meta;
+	enum maple_type type;
+	u16 base_seq;
+	void *e;
+
+	rcu_collide_setup_leaf(mt, false);
+	MT_BUG_ON(mt, mtree_store_range(mt, 31, 40, xa_mk_value(0x44),
+					GFP_KERNEL));
+	node = rcu_collide_leaf_at(mt, 0, &type, NULL, NULL);
+	meta = ma_meta(node, type);
+	MT_BUG_ON(mt, (meta->seq & 1) || meta->mod_start != 3 ||
+		      meta->collide != 0);
+
+	/* Verify in-place wr_node_shift and wr_slot_store record mod_start. */
+	mas_lock(&wmas);
+	mas_store_gfp(&wmas, xa_mk_value(0x55), GFP_KERNEL);
+	MT_BUG_ON(mt, mas_mn(&wmas) != node);
+	MT_BUG_ON(mt, READ_ONCE(meta->mod_start) != 3);
+	mas_set_range(&wmas, 21, 32);
+	mas_store_gfp(&wmas, xa_mk_value(0x33), GFP_KERNEL);
+	MT_BUG_ON(mt, wmas.store_type != wr_slot_store);
+	MT_BUG_ON(mt, mas_mn(&wmas) != node);
+	MT_BUG_ON(mt, READ_ONCE(meta->mod_start) != 2);
+	mas_unlock(&wmas);
+
+	/* Odd write affecting slots >= 2 lets readers at slots < 2 proceed. */
+	base_seq = READ_ONCE(meta->seq);
+	rcu_mod_start_write(meta, base_seq + 1, 2);
+
+	rcu_read_lock();
+	MT_BUG_ON(mt, mtree_load(mt, 5) != xa_mk_value(0x11));
+	MT_BUG_ON(mt, READ_ONCE(meta->collide) != 0);
+	e = mas_walk(&rmas);
+	MT_BUG_ON(mt, e != xa_mk_value(0x22) || rmas.index != 11 ||
+		      rmas.last != 20);
+	MT_BUG_ON(mt, rmas.seq != base_seq || READ_ONCE(meta->collide) != 0);
+	rcu_read_unlock();
+
+	rcu_mod_start_write(meta, base_seq + 2, 2);
+
+	rcu_read_lock();
+	e = mas_next(&rmas, 100);
+	MT_BUG_ON(mt, e != xa_mk_value(0x33) || rmas.index != 21);
+	MT_BUG_ON(mt, READ_ONCE(meta->collide) != 1);
+	rcu_read_unlock();
+
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
+static void run_check_rcu_mod_start_retry_resume(struct maple_tree *mt)
+{
+	struct maple_node *node;
+	struct maple_metadata *meta;
+	enum maple_type type;
+	struct ma_walk rw;
+	u16 base_seq;
+	void *e;
+
+	rcu_collide_setup_leaf(mt, false);
+	MT_BUG_ON(mt, mtree_store_range(mt, 31, 40, xa_mk_value(0x44),
+					GFP_KERNEL));
+	node = rcu_collide_leaf_at(mt, 0, &type, NULL, NULL);
+	meta = ma_meta(node, type);
+	base_seq = READ_ONCE(meta->seq);
+
+	rcu_read_lock();
+
+	/* Retry mismatch below mod_start skips spin and collide. */
+	rcu_mod_start_write(meta, base_seq + 1, 2);
+	e = ma_lookup_leaf_retry(mt, node, type, 15, base_seq);
+	MT_BUG_ON(mt, e != xa_mk_value(0x22) || READ_ONCE(meta->collide) != 0);
+
+	rw = ma_walk_leaf_retry(mt, node, type, 15, 0, U64_MAX, base_seq);
+	MT_BUG_ON(mt, rw.entry != xa_mk_value(0x22) || rw.min != 11 ||
+		      rw.max != 20 || rw.offset != 1 || rw.seq != base_seq ||
+		      READ_ONCE(meta->collide) != 0);
+
+	/* Completed single write also validates without spin or collide. */
+	rcu_mod_start_write(meta, base_seq + 2, 2);
+	e = ma_lookup_leaf_retry(mt, node, type, 15, base_seq);
+	MT_BUG_ON(mt, e != xa_mk_value(0x22) || READ_ONCE(meta->collide) != 0);
+
+	/* Retry mismatch at/above mod_start resumes from mod_start. */
+	e = ma_lookup_leaf_retry(mt, node, type, 25, base_seq);
+	MT_BUG_ON(mt, e != xa_mk_value(0x33) || READ_ONCE(meta->collide) != 1);
+
+	WRITE_ONCE(meta->collide, 0);
+	rw = ma_walk_leaf_retry(mt, node, type, 25, 0, U64_MAX, base_seq);
+	MT_BUG_ON(mt, rw.entry != xa_mk_value(0x33) || rw.min != 21 ||
+		      rw.max != 30 || rw.offset != 2 ||
+		      rw.seq != base_seq + 2 || READ_ONCE(meta->collide) != 1);
+
+	/* A second write (base_seq + 4) rejects bypass and rescans from 0. */
+	WRITE_ONCE(meta->collide, 0);
+	rcu_mod_start_write(meta, base_seq + 4, 2);
+	e = ma_lookup_leaf_retry(mt, node, type, 15, base_seq);
+	MT_BUG_ON(mt, e != xa_mk_value(0x22) || READ_ONCE(meta->collide) != 1);
+
+	WRITE_ONCE(meta->collide, 0);
+	rw = ma_walk_leaf_retry(mt, node, type, 15, 0, U64_MAX, base_seq);
+	MT_BUG_ON(mt, rw.entry != xa_mk_value(0x22) || rw.min != 11 ||
+		      rw.max != 20 || rw.offset != 1 ||
+		      rw.seq != base_seq + 4 || READ_ONCE(meta->collide) != 1);
+
+	rcu_read_unlock();
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
+static void run_check_rcu_mod_start_walk_resume(struct maple_tree *mt)
+{
+	struct rcu_collide_ctx ctx = {
+		.mt = mt,
+		.mode = COLLIDE_WALK_RESUME,
+	};
+	struct maple_node *node;
+	struct maple_metadata *meta;
+	enum maple_type type;
+	u16 base_seq;
+	pthread_t th;
+
+	rcu_collide_setup_leaf(mt, false);
+	MT_BUG_ON(mt, mtree_store_range(mt, 31, 40, xa_mk_value(0x44),
+					GFP_KERNEL));
+	node = rcu_collide_leaf_at(mt, 0, &type, NULL, NULL);
+	meta = ma_meta(node, type);
+	base_seq = READ_ONCE(meta->seq);
+
+	ctx.leaf = node;
+	ctx.ltype = type;
+	ctx.walk_idx = 25;
+	if (pthread_create(&th, NULL, rcu_collide_reader_fn, &ctx)) {
+		perror("creating mod_start walk resume reader");
+		exit(1);
+	}
+	while (READ_ONCE(ctx.stage) < COLLIDE_STAGE_READY)
+		usleep(10);
+	rcu_mod_start_write(meta, base_seq + 1, 2);
+	while (!READ_ONCE(meta->collide))
+		usleep(10);
+	rcu_mod_start_write(meta, base_seq + 2, 2);
+	pthread_join(th, NULL);
+	MT_BUG_ON(mt, !ctx.ok);
+	MT_BUG_ON(mt, meta->collide != 1);
+
+	rcu_collide_verify_retire(mt, node, 14, xa_mk_value(0x11));
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+
+static void run_check_rcu_mod_start(struct maple_tree *mt)
+{
+	struct rcu_collide_ctx ctx = {
+		.mt = mt,
+		.mode = COLLIDE_LOAD,
+	};
+	struct maple_node *node;
+	struct maple_metadata *meta;
+	enum maple_type type;
+	u16 base_seq;
+	pthread_t th;
+
+	run_check_rcu_mod_start_bypass(mt);
+	run_check_rcu_mod_start_retry_resume(mt);
+	run_check_rcu_mod_start_walk_resume(mt);
+
+	rcu_collide_setup_leaf(mt, false);
+	MT_BUG_ON(mt, mtree_store_range(mt, 31, 40, xa_mk_value(0x44),
+					GFP_KERNEL));
+	node = rcu_collide_leaf_at(mt, 0, &type, NULL, NULL);
+	meta = ma_meta(node, type);
+	base_seq = READ_ONCE(meta->seq);
+
+	ctx.leaf = node;
+	ctx.ltype = type;
+	ctx.walk_idx = 25;
+	if (pthread_create(&th, NULL, rcu_collide_reader_fn, &ctx)) {
+		perror("creating mod_start reader");
+		exit(1);
+	}
+	while (READ_ONCE(ctx.stage) < COLLIDE_STAGE_READY)
+		usleep(10);
+	rcu_mod_start_write(meta, base_seq + 1, 2);
+	while (!READ_ONCE(meta->collide))
+		usleep(10);
+	rcu_mod_start_write(meta, base_seq + 2, 2);
+	pthread_join(th, NULL);
+	MT_BUG_ON(mt, !ctx.ok);
+	MT_BUG_ON(mt, meta->collide != 1);
+
+	rcu_collide_verify_retire(mt, node, 14, xa_mk_value(0x11));
+	mt_validate(mt);
+	rcu_barrier();
+	mtree_destroy(mt);
+}
+#else
+static void run_check_rcu_mod_start(struct maple_tree *mt)
+{
+}
+#endif
+
+static noinline void check_rcu_seq_collide(struct maple_tree *mt)
+{
+	run_one_collide_mode(mt, COLLIDE_LOAD, false);
+	run_one_collide_mode(mt, COLLIDE_WALK, false);
+	run_one_collide_mode(mt, COLLIDE_PREV_END, false);
+	run_one_collide_mode(mt, COLLIDE_NEXT_MARKED, true);
+	run_one_collide_mode(mt, COLLIDE_PREV_MARKED, true);
+	run_one_collide_mode(mt, COLLIDE_MT_MARKED, true);
+	run_check_rcu_rewalk_collide(mt, false);
+	run_check_rcu_rewalk_collide(mt, true);
+	run_check_rcu_prealloc_collide(mt);
+	run_check_rcu_dup_resets_collide(mt);
+	run_check_rcu_mod_start(mt);
+}
+
 static noinline void check_rcu_slot_stores(void)
 {
 	struct maple_tree slot_mt;
 
 	run_check_rcu_slot_store_pivots(&slot_mt);
+	run_check_rcu_slot_store_marks(&slot_mt);
+	run_check_rcu_dead_bounds(&slot_mt);
+	run_check_rcu_slot_exact_fit(&slot_mt);
+	check_mark_ancestor_and_pause(&slot_mt);
 }
 
 static noinline
@@ -41752,6 +42930,8 @@ void farmer_tests(void)
 		check_rcu_threaded(&tree);
 		mtree_destroy(&tree);
 	}
+
+	check_rcu_seq_collide(&tree);
 
 #if defined(CONFIG_64BIT)
 	/* Captures from VMs that found previous errors */
