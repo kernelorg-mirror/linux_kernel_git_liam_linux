@@ -843,8 +843,17 @@ u64 ma_delta(struct maple_node *node, enum maple_type type,
 	if (!off)
 		return 0;
 	if (mt_layouts[type].is32)
-		return ((u32 *)((void *)node + off))[offset];
-	return ((u64 *)((void *)node + off))[offset];
+		return READ_ONCE(((u32 *)((void *)node + off))[offset]);
+	return READ_ONCE(((u64 *)((void *)node + off))[offset]);
+}
+
+static __always_inline
+u64 ma_piv_once(struct maple_node *node, enum maple_type type,
+		unsigned int offset)
+{
+	if (node_is_32b(type))
+		return READ_ONCE(ma_pivots32(node, type)[offset]);
+	return READ_ONCE(ma_pivots(node, type)[offset]);
 }
 
 /* ma_pivot() - Return the end index of slot @offset in @node. */
@@ -920,8 +929,8 @@ u64 ma_pivs_last(const struct ma_pivs *p, unsigned char offset)
 	if (p->dense)
 		return p->min + offset;
 	if (p->is32)
-		return p->min + p->p32[offset];
-	return p->min + p->p64[offset];
+		return p->min + READ_ONCE(p->p32[offset]);
+	return p->min + READ_ONCE(p->p64[offset]);
 }
 
 /* The first index of slot @offset. */
@@ -1023,7 +1032,7 @@ static inline bool ma_mark_test(u8 *marks, enum maple_type type,
 	if (slot >= mt_slots[type])
 		return false;
 
-	return marks[slot] & BIT(mark);
+	return READ_ONCE(marks[slot]) & BIT(mark);
 }
 
 static inline void ma_mark_set(u8 *marks, enum maple_type type,
@@ -1032,7 +1041,7 @@ static inline void ma_mark_set(u8 *marks, enum maple_type type,
 	if (slot >= mt_slots[type])
 		return;
 
-	marks[slot] |= BIT(mark);
+	WRITE_ONCE(marks[slot], READ_ONCE(marks[slot]) | BIT(mark));
 }
 
 static inline void ma_mark_clear(u8 *marks, enum maple_type type,
@@ -1041,7 +1050,7 @@ static inline void ma_mark_clear(u8 *marks, enum maple_type type,
 	if (slot >= mt_slots[type])
 		return;
 
-	marks[slot] &= ~BIT(mark);
+	WRITE_ONCE(marks[slot], READ_ONCE(marks[slot]) & ~BIT(mark));
 }
 
 static inline void ma_mark_clear_slots(u8 *marks, unsigned char start,
@@ -1059,7 +1068,7 @@ static inline u8 ma_marks_for_parent(struct maple_node *node,
 	unsigned char i;
 
 	for (i = 0; i < mt_slots[type]; i++)
-		pmarks |= marks[i];
+		pmarks |= READ_ONCE(marks[i]);
 
 	return pmarks;
 }
@@ -1071,7 +1080,7 @@ static inline u8 ma_marks_union(u8 *marks, unsigned char start,
 	u8 ret = 0;
 
 	while (start <= end)
-		ret |= marks[start++];
+		ret |= READ_ONCE(marks[start++]);
 
 	return ret;
 }
@@ -1284,7 +1293,7 @@ static __always_inline unsigned char ma_meta_end(struct maple_node *mn,
 {
 	struct maple_metadata *meta = ma_meta(mn, mt);
 
-	return meta->end;
+	return READ_ONCE(meta->end);
 }
 
 /*
@@ -1947,7 +1956,7 @@ unsigned char ma_data_end64(struct maple_node *node,
 	if (type == maple_arange_64)
 		return ma_meta_end(node, type);
 
-	if (pivots[mt_pivots[type] - 1] < span)
+	if (READ_ONCE(pivots[mt_pivots[type] - 1]) < span)
 		return mt_pivots[type];
 
 	return ma_meta_end(node, type);
@@ -1964,7 +1973,7 @@ unsigned char ma_data_end32(struct maple_node *node,
 		return ma_meta_end(node, type);
 
 	/* A full node's last pivot is strictly below its span. */
-	if (pivots[mt_pivots[type] - 1] < span)
+	if (READ_ONCE(pivots[mt_pivots[type] - 1]) < span)
 		return mt_pivots[type];
 
 	return ma_meta_end(node, type);
@@ -2463,7 +2472,7 @@ static inline u8 ma_marks_lost(struct maple_node *node, enum maple_type type,
 	u8 *marks = ma_marks(node, type);
 
 	for (unsigned int i = 0; lost && i < mt_slots[type]; i++)
-		lost &= ~marks[i];
+		lost &= ~READ_ONCE(marks[i]);
 
 	return lost;
 }
@@ -2471,19 +2480,17 @@ static inline u8 ma_marks_lost(struct maple_node *node, enum maple_type type,
 /* mas_set_parent_marks() - Sync parent mark byte for @mas->node. */
 static inline u8 mas_set_parent_marks(struct ma_state *mas, u8 marks)
 {
-	struct maple_node *pnode;
-	enum maple_type ptype;
-	unsigned char pslot;
+	struct ma_parent p;
 	u8 *pmarks;
 	u8 lost;
 
-	pnode = mte_parent(mas->node);
-	pslot = mte_parent_slot(mas->node);
-	ptype = mas_parent_type(mas, mas->node);
-	pmarks = ma_marks(pnode, ptype);
-	lost = pmarks[pslot];
+	if (unlikely(!mas_load_parent(mas, mas->node, &p)))
+		return 0;
+
+	pmarks = ma_marks(p.node, p.type);
+	lost = READ_ONCE(pmarks[p.slot]);
 	if (unlikely(marks & ~lost))
-		pmarks[pslot] = lost | marks;
+		WRITE_ONCE(pmarks[p.slot], lost | marks);
 	return lost & ~marks;
 }
 
@@ -2491,22 +2498,20 @@ static inline u8 mas_set_parent_marks(struct ma_state *mas, u8 marks)
 static void mte_update_mark(struct ma_state *mas, struct maple_enode *enode,
 		enum maple_type type, mt_mark_t mark)
 {
-	struct maple_node *pnode;
-	unsigned char pslot;
+	struct ma_parent p;
+	u8 *pmarks;
 
-	while (!mte_is_root(enode) &&
+	while (mas_load_parent(mas, enode, &p) &&
 	       ma_marks_lost(mte_to_node(enode), type, BIT(mark))) {
-		u8 *pmarks, old;
+		u8 old;
 
-		pnode = mte_parent(enode);
-		pslot = mte_parent_slot(enode);
-		type = mas_parent_type(mas, enode);
-		pmarks = ma_marks(pnode, type);
-		old = pmarks[pslot];
+		type = p.type;
+		pmarks = ma_marks(p.node, type);
+		old = READ_ONCE(pmarks[p.slot]);
 		if (!(old & BIT(mark)))
 			break;
-		pmarks[pslot] = old & ~BIT(mark);
-		enode = mt_mk_node(pnode, type);
+		WRITE_ONCE(pmarks[p.slot], old & ~BIT(mark));
+		enode = mt_mk_node(p.node, type);
 	}
 }
 
@@ -2517,13 +2522,11 @@ static void mte_update_mark(struct ma_state *mas, struct maple_enode *enode,
 static void mte_update_parents(struct ma_state *mas, struct maple_enode *enode,
 			       u8 lost, bool has)
 {
-	struct maple_node *pnode;
-	enum maple_type ptype;
+	struct ma_parent p;
 	void __rcu **slots;
-	unsigned char pslot;
 	bool null_done = false;
 
-	while (!mte_is_root(enode)) {
+	while (mas_load_parent(mas, enode, &p)) {
 		if (lost)
 			lost = ma_marks_lost(mte_to_node(enode),
 					     mas_node_type(mas, enode), lost);
@@ -2531,25 +2534,23 @@ static void mte_update_parents(struct ma_state *mas, struct maple_enode *enode,
 		if (!lost && null_done)
 			return;
 
-		pnode = mte_parent(enode);
-		ptype = mas_parent_type(mas, enode);
-		pslot = mte_parent_slot(enode);
 		if (lost) {
-			u8 *pmarks = ma_marks(pnode, ptype);
+			u8 *pmarks = ma_marks(p.node, p.type);
+			u8 old = READ_ONCE(pmarks[p.slot]);
 
-			lost &= pmarks[pslot];
+			lost &= old;
 			if (lost)
-				pmarks[pslot] &= ~lost;
+				WRITE_ONCE(pmarks[p.slot], old & ~lost);
 		}
 
-		enode = mt_mk_node(pnode, ptype);
+		enode = mt_mk_node(p.node, p.type);
 		if (null_done)
 			continue;
 
-		slots = ma_slots(pnode, ptype);
-		if (mas_slot_null(mas, slots, pslot, has) == has)
+		slots = ma_slots(p.node, p.type);
+		if (mas_slot_null(mas, slots, p.slot, has) == has)
 			null_done = true;
-		else if (!has && ma_child_null(mas->tree, pnode, ptype))
+		else if (!has && ma_child_null(mas->tree, p.node, p.type))
 			null_done = true;
 	}
 
@@ -2634,9 +2635,13 @@ static inline u8 mas_wr_clear_marks(struct ma_wr_state *wr_mas)
 	if (!mt_has_marks(mas->tree))
 		return 0;
 
+	/* Order NULL slot store before clearing marks for RCU readers. */
+	if (mt_in_rcu(mas->tree))
+		smp_wmb();
+
 	marks = ma_marks(wr_mas->node, wr_mas->type);
-	lost = marks[mas->offset];
-	marks[mas->offset] = 0;
+	lost = READ_ONCE(marks[mas->offset]);
+	WRITE_ONCE(marks[mas->offset], 0);
 	return lost;
 }
 
@@ -6021,9 +6026,9 @@ static inline void mas_wr_slot_store(struct ma_wr_state *wr_mas)
 	if (marks) {
 		if (wr_mas->entry) {
 			/* Nothing is lost, the new entry holds the union */
-			marks[mas->offset] = entry_marks;
+			WRITE_ONCE(marks[mas->offset], entry_marks);
 		} else {
-			marks[mas->offset] = 0;
+			WRITE_ONCE(marks[mas->offset], 0);
 			lost = entry_marks;
 		}
 	}
@@ -7400,13 +7405,24 @@ out:
 }
 EXPORT_SYMBOL(mas_alloc_cyclic);
 
-static __always_inline void mas_rewalk(struct ma_state *mas, u64 index)
+static __always_inline void *mas_rewalk_entry(struct ma_state *mas, u64 index)
 {
+	void *entry;
+
 retry:
-	mas_set(mas, index);
-	mas_state_walk(mas);
+	mas->index = index;
+	mas->last = index;
+	mas->status = ma_start;
+	entry = mas_state_walk(mas);
 	if (mas_is_start(mas))
 		goto retry;
+
+	return entry;
+}
+
+static __always_inline void mas_rewalk(struct ma_state *mas, u64 index)
+{
+	mas_rewalk_entry(mas, index);
 }
 
 static inline bool mas_ceiling_overflow(struct ma_state *mas);
@@ -7625,6 +7641,7 @@ static void *mas_prev_slot(struct ma_state *mas, u64 min, bool empty)
 	enum maple_type type;
 	struct maple_node *node;
 	struct ma_pivs pivs;
+	u64 orig_index = mas->index, orig_last = mas->last;
 	u64 save_point = mas->index;
 
 retry:
@@ -7647,8 +7664,10 @@ retry:
 again:
 	if (likely(mas->offset)) {
 		mas->offset--;
-		mas->last = mas->index - 1;
+		mas->last = ma_pivs_last(&pivs, mas->offset);
 		mas->index = ma_pivs_first(&pivs, mas->offset);
+		if (unlikely(mas->index > mas->last))
+			goto dead;
 	} else  {
 		if (mas->index <= min)
 			goto underflow;
@@ -7667,6 +7686,9 @@ again:
 	}
 
 	slots = ma_slots(node, type);
+	if (!ma_is_dense(type))
+		/* Pairs with mas_wr_slot_store() smp_wmb(). */
+		smp_rmb();
 	entry = mas_slot(mas, slots, mas->offset);
 	if (unlikely(ma_dead_node(node)))
 		goto dead;
@@ -7708,17 +7730,33 @@ underflow:
 	return NULL;
 
 dead:
-	mas_rewalk(mas, save_point);
-	if (likely(mas_is_active(mas)))
+	entry = mas_rewalk_entry(mas, save_point);
+	if (likely(mas_is_active(mas))) {
+		if (!entry)
+			mas_extend_trailing_null(mas);
+		if (mas->index < orig_index && mas->last < orig_last &&
+		    (entry || empty)) {
+			if (unlikely(mas->last < min))
+				goto underflow;
+			return entry;
+		}
+		if (unlikely(mas->index <= min))
+			goto underflow;
+		save_point = mas->index;
 		goto retry;
+	}
 
 	if (mas_prev_rewalk_ceiling(mas, min, &entry)) {
 		if (mas_is_active(mas)) {
 			if (entry || empty) {
+				if (unlikely(mas->last < min))
+					goto underflow;
 				if (!entry)
 					mas_extend_trailing_null(mas);
 				return entry;
 			}
+			if (unlikely(mas->index <= min))
+				goto underflow;
 			save_point = mas->index;
 			goto retry;
 		}
@@ -7851,6 +7889,12 @@ int ma_next_slot(struct ma_state *mas, struct maple_node *node,
 		else
 			mas->last = mas->max;
 
+		if (unlikely(mas->index > mas->last))
+			return -EAGAIN;
+
+		if (!ma_is_dense(type))
+			/* Pairs with mas_wr_slot_store() smp_wmb(). */
+			smp_rmb();
 		*entry = mt_slot(mas->tree, slots, offset);
 		if (*entry)
 			return 0;
@@ -7895,6 +7939,7 @@ int ma_next_slot(struct ma_state *mas, struct maple_node *node,
 static void *mas_next_slot(struct ma_state *mas, u64 max, bool empty)
 {
 	const u64 limit = max;
+	u64 orig_index = mas->index, orig_last = mas->last;
 	u64 save_point = mas->last;
 	struct maple_node *node;
 	enum maple_type type;
@@ -7939,7 +7984,7 @@ next_node:
 		break;
 	}
 
-	if (unlikely(ma_dead_node(node)))
+	if (unlikely(ma_dead_node(node) || ret == -EAGAIN))
 		goto dead;
 
 	if (ret == -ENOENT)
@@ -7954,9 +7999,25 @@ next_node:
 	return entry;
 
 dead:
-	mas_rewalk(mas, save_point);
-	if (likely(mas_is_active(mas)))
+	entry = mas_rewalk_entry(mas, save_point);
+	if (likely(mas_is_active(mas))) {
+		if (!entry)
+			mas_extend_trailing_null(mas);
+		if (mas->index > orig_index && mas->last > orig_last &&
+		    (entry || empty)) {
+			if (unlikely(mas->index > limit)) {
+				mas->status = ma_overflow;
+				return NULL;
+			}
+			return entry;
+		}
+		if (unlikely(mas->last >= limit)) {
+			mas->status = ma_overflow;
+			return NULL;
+		}
+		save_point = mas->last;
 		goto retry;
+	}
 
 	return mas_next_no_node(mas);
 }
@@ -8387,41 +8448,79 @@ static inline u8 *mas_marks(struct ma_state *mas)
 static void mas_propagate_mark(struct ma_state *mas, mt_mark_t mark)
 {
 	struct maple_enode *enode = mas->node;
-	struct maple_node *pnode;
-	enum maple_type ptype;
-	unsigned char pslot;
+	struct ma_parent p;
 	u8 *pmarks;
+	u8 val;
 
-	while (!mte_is_root(enode)) {
-		pnode = mte_parent(enode);
-		pslot = mte_parent_slot(enode);
-		ptype = mas_parent_type(mas, enode);
-		pmarks = ma_marks(pnode, ptype);
-		if (pmarks[pslot] & BIT(mark))
+	while (mas_load_parent(mas, enode, &p)) {
+		pmarks = ma_marks(p.node, p.type);
+		val = READ_ONCE(pmarks[p.slot]);
+		if (val & BIT(mark))
 			break;
 
-		pmarks[pslot] |= BIT(mark);
-		enode = mt_mk_node(pnode, ptype);
+		WRITE_ONCE(pmarks[p.slot], val | BIT(mark));
+		enode = mt_mk_node(p.node, p.type);
 	}
+}
+
+/*
+ * mas_active_mark() - Read @mark on the active slot @mas->offset and verify
+ * the slot did not change concurrently under RCU.
+ *
+ * Return: 1 if @mark is set, 0 if clear, -EAGAIN if the slot changed.
+ */
+static inline int mas_active_mark(struct ma_state *mas, void *entry,
+				  mt_mark_t mark)
+{
+	struct maple_node *node;
+	enum maple_type type;
+	u8 *marks;
+	bool res;
+
+	if (!mas_is_active(mas))
+		return 0;
+
+	node = mas_mn(mas);
+	type = mas_node_type(mas, mas->node);
+	marks = ma_marks(node, type);
+	if (!marks)
+		return 0;
+
+	res = ma_mark_test(marks, type, mas->offset, mark);
+	/* ma_dead_node() smp_rmb() pairs with mas_wr_clear_marks() smp_wmb(). */
+	if (unlikely(ma_dead_node(node)))
+		return -EAGAIN;
+	if (unlikely(mt_slot(mas->tree, ma_slots(node, type), mas->offset) !=
+		     entry))
+		return -EAGAIN;
+
+	return res ? 1 : 0;
 }
 
 bool mas_get_mark(struct ma_state *mas, mt_mark_t mark)
 {
-	u8 *marks;
+	u64 idx = mas->index;
+	void *entry;
+	int ret;
 
 	if (mark > MT_MARK_MAX)
 		return false;
 
 	mas_may_init_lock_check(mas);
-	if (!mas_walk(mas))
+retry:
+	entry = mas_walk(mas);
+	if (!entry)
 		return false;
 
-	marks = mas_marks(mas);
-	if (!marks)
-		return false;
+	ret = mas_active_mark(mas, entry, mark);
+	if (unlikely(ret == -EAGAIN)) {
+		mas->index = idx;
+		mas->last = idx;
+		mas->status = ma_start;
+		goto retry;
+	}
 
-	return ma_mark_test(marks, mas_node_type(mas, mas->node), mas->offset,
-			    mark);
+	return ret > 0;
 }
 EXPORT_SYMBOL_GPL(mas_get_mark);
 
@@ -8532,21 +8631,23 @@ retry:
 	}
 
 	for (; offset <= end; offset++, min = pivot + 1) {
+		u8 m;
+
 		if (offset < end)
 			pivot = mas_leaf_pivot(mas, node, type, offset);
 		else
 			pivot = mas->max;
 
 		if (min > max) {
+			if (unlikely(!offset))
+				goto dead;
 			pivot = min - 1;
 			offset--;
 			goto overflow;
 		}
 
-		if (!marks[offset])
-			continue;
-
-		if (!(marks[offset] & BIT(mark)))
+		m = READ_ONCE(marks[offset]);
+		if (!(m & BIT(mark)))
 			continue;
 
 		entry = mas_slot(mas, slots, offset);
@@ -8645,18 +8746,23 @@ retry:
 		offset++;
 
 	for (;; offset--) {
+		u8 m;
+
 		if (offset < end)
 			pivot = mas_leaf_pivot(mas, node, type, offset);
 		else
 			pivot = mas->max;
 
 		if (pivot < min) {
+			if (unlikely(offset >= end))
+				goto dead;
 			low = pivot + 1;
 			offset++;
 			goto underflow;
 		}
 
-		if (marks[offset] && (marks[offset] & BIT(mark))) {
+		m = READ_ONCE(marks[offset]);
+		if (m & BIT(mark)) {
 			low = mas_leaf_min(mas, node, type, offset);
 			entry = mas_slot(mas, slots, offset);
 			if (unlikely(ma_dead_node(node)))
