@@ -1362,10 +1362,8 @@ struct ma_seq_guard {
 };
 
 static __always_inline struct ma_seq_guard
-ma_seq_write_begin(struct maple_node *node, enum maple_type type,
-		   unsigned char mod_start)
+ma_seq_write_begin(struct maple_metadata *meta, unsigned char mod_start)
 {
-	struct maple_metadata *meta = ma_meta(node, type);
 	struct ma_seq_guard g = { };
 
 	if (IS_ENABLED(CONFIG_PREEMPT_RT))
@@ -1689,6 +1687,23 @@ static inline bool mas_above_ceiling(struct ma_state *mas, u64 index)
 	return index > mas_tree_max(mas);
 }
 
+static __always_inline u64
+ma_node_delta(struct maple_node *node, enum maple_type mt, unsigned char off)
+{
+	BUILD_BUG_ON(offsetof(struct maple_mrange_32, pivot) !=
+		     offsetof(struct maple_range_32, pivot));
+	BUILD_BUG_ON(offsetof(struct maple_arange_32, pivot) !=
+		     offsetof(struct maple_range_32, pivot));
+	BUILD_BUG_ON(offsetof(struct maple_mrange_64, pivot) !=
+		     offsetof(struct maple_range_64, pivot));
+	BUILD_BUG_ON(offsetof(struct maple_arange_64, pivot) !=
+		     offsetof(struct maple_range_64, pivot));
+
+	if (node_is_32b(mt))
+		return READ_ONCE(node->mr32.pivot[off]);
+	return READ_ONCE(node->mr64.pivot[off]);
+}
+
 /*
  * mas_ascend() - Walk up a level of the tree.
  * @mas: The maple state
@@ -1725,7 +1740,7 @@ static int mas_ascend(struct ma_state *mas)
 
 	min = mas->min;
 	if (mas->offset)
-		min -= ma_delta(p_node, p.type, mas->offset - 1) + 1;
+		min -= ma_node_delta(p_node, p.type, mas->offset - 1) + 1;
 
 	/* Pairs with smp_wmb() in mte_set_node_dead(). */
 	smp_rmb();
@@ -1751,10 +1766,10 @@ static int mas_ascend(struct ma_state *mas)
 
 		a_node = p.node;
 		if (p.slot)
-			a_min -= ma_delta(a_node, p.type, p.slot - 1) + 1;
+			a_min -= ma_node_delta(a_node, p.type, p.slot - 1) + 1;
 
 		if (p.slot < mt_pivots[p.type])
-			max = ma_pivot(a_node, p.type, p.slot, a_min);
+			max = a_min + ma_node_delta(a_node, p.type, p.slot);
 
 		/* Pairs with smp_wmb() in mte_set_node_dead(). */
 		smp_rmb();
@@ -2795,6 +2810,11 @@ static __always_inline void mas_wr_update_parents(struct ma_wr_state *wr_mas,
 	__mas_wr_update_parents(wr_mas, lost);
 }
 
+static noinline void mas_wr_update_parents_out(struct ma_wr_state *wr_mas,
+					       u8 lost)
+{
+	mas_wr_update_parents(wr_mas, lost);
+}
 /* mas_wr_clear_marks() - Clear marks on @mas->offset; return bits cleared. */
 static inline u8 mas_wr_clear_marks(struct ma_wr_state *wr_mas)
 {
@@ -3112,11 +3132,14 @@ void ma_wr_node_walk(struct ma_wr_state *wr_mas, enum maple_type type)
 
 	BUILD_BUG_ON(offsetof(struct maple_mrange_32, pivot) !=
 		     offsetof(struct maple_range_32, pivot));
+	BUILD_BUG_ON(offsetof(struct maple_arange_32, pivot) !=
+		     offsetof(struct maple_range_32, pivot));
 	BUILD_BUG_ON(offsetof(struct maple_mrange_64, pivot) !=
+		     offsetof(struct maple_range_64, pivot));
+	BUILD_BUG_ON(offsetof(struct maple_arange_64, pivot) !=
 		     offsetof(struct maple_range_64, pivot));
 
 	wr_mas->node = node;
-	count = mas->end = ma_data_end(node, type, mas->min, mas->max);
 	offset = mas->offset;
 
 	/*
@@ -3128,6 +3151,8 @@ void ma_wr_node_walk(struct ma_wr_state *wr_mas, enum maple_type type)
 	if (node_is_32b(type)) {
 		u32 *pivots = node->mr32.pivot;
 
+		count = ma_data_end32(node, type, pivots, mas->max - mas->min);
+		mas->end = count;
 		wr_mas->pivots32 = pivots;
 		while (offset < count && rel > pivots[offset])
 			offset++;
@@ -3138,6 +3163,8 @@ void ma_wr_node_walk(struct ma_wr_state *wr_mas, enum maple_type type)
 	} else {
 		u64 *pivots = node->mr64.pivot;
 
+		count = ma_data_end64(node, type, pivots, mas->max - mas->min);
+		mas->end = count;
 		wr_mas->pivots = pivots;
 		while (offset < count && rel > pivots[offset])
 			offset++;
@@ -5910,6 +5937,8 @@ static __always_inline bool mas_wr_walk(struct ma_wr_state *wr_mas)
 				type = maple_leaf_32;
 				count = ma_data_end32(node, maple_leaf_32,
 						      pivots, max - min);
+				mas_wr_walk_leaf_seq(mas, node, maple_leaf_32,
+						     count);
 				slots = node->mr32.slot;
 			} else {
 				type = maple_arange_32;
@@ -5929,6 +5958,8 @@ static __always_inline bool mas_wr_walk(struct ma_wr_state *wr_mas)
 				type = maple_leaf_64;
 				count = ma_data_end64(node, maple_leaf_64,
 						      pivots, max - min);
+				mas_wr_walk_leaf_seq(mas, node, maple_leaf_64,
+						     count);
 				slots = node->mr64.slot;
 			} else {
 				type = maple_arange_64;
@@ -5972,9 +6003,7 @@ static __always_inline bool mas_wr_walk(struct ma_wr_state *wr_mas)
 	mas->max = max;
 	mas->offset = offset;
 	mas->end = count;
-	if (is_leaf)
-		mas_wr_walk_leaf_seq(mas, node, type, count);
-	else
+	if (!is_leaf)
 		mas->seq = MA_SEQ_NONE;
 	mas->depth = depth;
 	wr_mas->type = type;
@@ -6697,16 +6726,22 @@ static inline u8 mas_wr_node_replace(struct ma_wr_state *wr_mas,
 	return wr_mas->entry ? 0 : entry_marks;
 }
 
-static __always_inline bool ma_wr_can_inplace_rcu(struct ma_wr_state *wr_mas,
-		unsigned char new_end)
+static __always_inline bool
+ma_wr_can_inplace_rcu_type(const struct ma_state *mas, enum maple_type type,
+			   unsigned char new_end)
 {
-	struct ma_state *mas = wr_mas->mas;
-	unsigned char lim = mt_pivots[wr_mas->type] - 1;
+	unsigned char lim = mt_pivots[type] - 1;
 
 	if (IS_ENABLED(CONFIG_PREEMPT_RT))
 		return false;
 
 	return mas->end < lim && new_end < lim && mas->seq < MA_SEQ_MAX;
+}
+
+static __always_inline bool
+ma_wr_can_inplace_rcu(struct ma_wr_state *wr_mas, unsigned char new_end)
+{
+	return ma_wr_can_inplace_rcu_type(wr_mas->mas, wr_mas->type, new_end);
 }
 
 static noinline void ma_wr_shift_rcu(struct ma_wr_state *wr_mas,
@@ -6769,7 +6804,7 @@ static noinline u8 mas_wr_node_shift(struct ma_wr_state *wr_mas,
 		suffix_len = mas->end - offset_end + 1;
 
 	if (in_rcu)
-		g = ma_seq_write_begin(node, type, old_offset);
+		g = ma_seq_write_begin(ma_meta(node, type), old_offset);
 
 	if (suffix_len && delta) {
 		if (in_rcu) {
@@ -6828,7 +6863,7 @@ static noinline u8 mas_wr_node_shift(struct ma_wr_state *wr_mas,
  *
  * Attempts to reuse the node, but may allocate.
  */
-static inline void mas_wr_node_store(struct ma_wr_state *wr_mas)
+static noinline void mas_wr_node_store(struct ma_wr_state *wr_mas)
 {
 	struct ma_state *mas = wr_mas->mas;
 	unsigned char offset_end = wr_mas->offset_end;
@@ -6918,7 +6953,8 @@ static inline void mas_wr_slot_store(struct ma_wr_state *wr_mas)
 	}
 
 	if (in_rcu)
-		g = ma_seq_write_begin(wr_mas->node, wr_mas->type, offset);
+		g = ma_seq_write_begin(ma_meta(wr_mas->node, wr_mas->type),
+				       offset);
 
 	rcu_assign_pointer(slots[dst], wr_mas->entry);
 	ma_slot_write_pivots(wr_mas, offset, d0, expand, d1);
@@ -7174,7 +7210,7 @@ static noinline enum store_type mas_wr_extend_null_span(struct ma_wr_state *wr_m
 	return wr_invalid;
 }
 
-static inline enum store_type mas_wr_extend_null(struct ma_wr_state *wr_mas)
+static noinline enum store_type mas_wr_extend_null(struct ma_wr_state *wr_mas)
 {
 	struct ma_state *mas = wr_mas->mas;
 	bool check_next = false, check_prev = false;
@@ -7411,7 +7447,9 @@ static void mas_wr_dense_null_range(struct ma_wr_state *wr_mas)
 	mas->last = mas->min + i;
 }
 
-static inline void mas_wr_exact_fit(struct ma_wr_state *wr_mas)
+static __always_inline void
+ma_wr_exact_fit(struct ma_wr_state *wr_mas, bool check_dense, bool check_marks,
+		bool inline_parents)
 {
 	struct ma_state *mas = wr_mas->mas;
 	bool null_changed = !!wr_mas->entry ^ !!wr_mas->content;
@@ -7422,12 +7460,21 @@ static inline void mas_wr_exact_fit(struct ma_wr_state *wr_mas)
 		return;
 
 	if (!wr_mas->entry) {
-		if (unlikely(ma_is_dense(wr_mas->type)))
+		if (check_dense && unlikely(ma_is_dense(wr_mas->type)))
 			mas_wr_dense_null_range(wr_mas);
-		lost = mas_wr_clear_marks(wr_mas);
+		if (check_marks)
+			lost = mas_wr_clear_marks(wr_mas);
 	}
 
-	mas_wr_update_parents(wr_mas, lost);
+	if (inline_parents)
+		mas_wr_update_parents(wr_mas, lost);
+	else
+		mas_wr_update_parents_out(wr_mas, lost);
+}
+
+static inline void mas_wr_exact_fit(struct ma_wr_state *wr_mas)
+{
+	ma_wr_exact_fit(wr_mas, true, true, true);
 }
 
 /*
@@ -7458,7 +7505,8 @@ static noinline void mas_wr_append(struct ma_wr_state *wr_mas)
 	}
 
 	if (in_rcu)
-		g = ma_seq_write_begin(wr_mas->node, wr_mas->type, end);
+		g = ma_seq_write_begin(ma_meta(wr_mas->node, wr_mas->type),
+				       end);
 
 	if (new_end < mt_pivots[wr_mas->type]) {
 		wr_set_piv(wr_mas, new_end, wr_piv(wr_mas, end));
@@ -8168,7 +8216,7 @@ static inline enum store_type mas_wr_store_type(struct ma_wr_state *wr_mas)
 	/* Potential spanning rebalance collapsing a node */
 	if (new_end < mt_min_slots[wr_mas->type]) {
 		if (!mte_is_root(mas->node))
-			return  wr_rebalance;
+			return wr_rebalance;
 		if (!in_rcu || ma_wr_can_inplace_rcu(wr_mas, new_end)) {
 			if (appending)
 				return wr_append;
@@ -8532,39 +8580,134 @@ static inline bool ma_leaf_seq_changed(struct maple_node *node,
 	return unlikely(READ_ONCE(ma_meta(node, type)->seq) != seq);
 }
 
+static noinline struct maple_metadata *
+ma_meta_fallback(struct maple_node *lnode, enum maple_type lmt)
+{
+	return ma_meta(lnode, lmt);
+}
+
+static noinline unsigned char
+ma_data_end_fallback(struct maple_node *node, enum maple_type mt,
+		     u64 min, u64 max)
+{
+	return ma_data_end(node, mt, min, max);
+}
+
+static noinline void __rcu **
+ma_slots_fallback(struct maple_node *node, enum maple_type mt)
+{
+	return ma_slots(node, mt);
+}
+
+static __always_inline struct maple_metadata *
+ma_leaf_meta(struct maple_node *lnode, enum maple_type lmt)
+{
+	if (lmt == maple_leaf_32)
+		return &lnode->mr32.meta;
+	if (lmt == maple_leaf_64)
+		return &lnode->mr64.meta;
+	return ma_meta_fallback(lnode, lmt);
+}
+
+static __always_inline int
+mas_leaf_verify_seq(struct ma_state *mas, struct maple_node *parent,
+		    struct maple_node *lnode, enum maple_type lmt, u64 min,
+		    u64 max, unsigned char *end)
+{
+	struct maple_metadata *meta = ma_leaf_meta(lnode, lmt);
+	u16 seq = READ_ONCE(meta->seq);
+
+	if (unlikely(seq & 1))
+		return mas_leaf_seq_end_retry(mas, parent, lnode, lmt, min, max,
+					      end);
+	/* Pairs with smp_wmb() in ma_seq_write_begin(). */
+	smp_rmb();
+	mas->seq = seq;
+	*end = READ_ONCE(meta->end);
+	if (unlikely((parent && ma_dead_node(parent)) || ma_dead_node(lnode)))
+		return 1;
+	/* Pairs with smp_wmb() in ma_seq_write_end(). */
+	smp_rmb();
+	if (unlikely(READ_ONCE(meta->seq) != seq))
+		return mas_leaf_seq_end_retry(mas, parent, lnode, lmt, min, max,
+					      end);
+	return 0;
+}
+
 static noinline int mas_leaf_read_seq_end(struct ma_state *mas,
 		struct maple_node *parent, struct maple_node *lnode,
 		enum maple_type lmt, u64 min, u64 max, unsigned char *end)
 {
-	bool has_seq = ma_is_leaf(lmt) && !ma_is_dense(lmt) &&
-		       ma_leaf_has_seq(lnode, lmt);
+	unsigned int count;
 
-	if (has_seq) {
-		u16 seq = READ_ONCE(ma_meta(lnode, lmt)->seq);
-
-		if (unlikely(seq & 1))
-			return mas_leaf_seq_end_retry(mas, parent, lnode, lmt,
-						      min, max, end);
-		smp_rmb();
-		mas->seq = seq;
-	} else {
+	if (unlikely(ma_is_dense(lmt))) {
 		mas->seq = MA_SEQ_NONE;
-	}
-
-	if (unlikely(ma_is_dense(lmt)))
 		*end = max - min;
-	else
-		*end = ma_data_end(lnode, lmt, min, max);
-
-	if (unlikely((parent && ma_dead_node(parent)) || ma_dead_node(lnode)))
-		return 1;
-	if (has_seq) {
-		smp_rmb();
-		if (unlikely(READ_ONCE(ma_meta(lnode, lmt)->seq) != mas->seq))
-			return mas_leaf_seq_end_retry(mas, parent, lnode, lmt,
-						      min, max, end);
+		goto check_dead;
 	}
-	return 0;
+
+	if (!ma_is_leaf(lmt)) {
+		mas->seq = MA_SEQ_NONE;
+		if (lmt == maple_arange_32)
+			*end = READ_ONCE(lnode->ma32.meta.end);
+		else if (lmt == maple_arange_64)
+			*end = READ_ONCE(lnode->ma64.meta.end);
+		else
+			*end = ma_data_end_fallback(lnode, lmt, min, max);
+		goto check_dead;
+	}
+
+	count = mt_pivots[lmt];
+	if (node_is_32b(lmt)) {
+		u32 last_piv = READ_ONCE(lnode->mr32.pivot[count - 1]);
+		u32 span = max - min;
+
+		if (last_piv < span) {
+			mas->seq = MA_SEQ_NONE;
+			*end = count;
+			goto check_dead;
+		}
+		if (!IS_ENABLED(CONFIG_PREEMPT_RT) && last_piv == U32_MAX)
+			return mas_leaf_verify_seq(mas, parent, lnode, lmt,
+						   min, max, end);
+	} else {
+		u64 last_piv = READ_ONCE(lnode->mr64.pivot[count - 1]);
+		u64 span = max - min;
+
+		if (last_piv < span) {
+			mas->seq = MA_SEQ_NONE;
+			*end = count;
+			goto check_dead;
+		}
+		if (!IS_ENABLED(CONFIG_PREEMPT_RT) && last_piv == U64_MAX)
+			return mas_leaf_verify_seq(mas, parent, lnode, lmt,
+						   min, max, end);
+	}
+
+	mas->seq = MA_SEQ_NONE;
+	*end = READ_ONCE(ma_leaf_meta(lnode, lmt)->end);
+check_dead:
+	return unlikely((parent && ma_dead_node(parent)) || ma_dead_node(lnode));
+}
+
+static __always_inline void __rcu **
+ma_internal_slots(struct maple_node *node, enum maple_type mt)
+{
+	if (mt == maple_arange_32)
+		return node->ma32.slot;
+	if (mt == maple_arange_64)
+		return node->ma64.slot;
+	return ma_slots_fallback(node, mt);
+}
+
+static __always_inline unsigned char
+ma_internal_end(struct maple_node *node, enum maple_type mt, u64 min, u64 max)
+{
+	if (mt == maple_arange_32)
+		return READ_ONCE(node->ma32.meta.end);
+	if (mt == maple_arange_64)
+		return READ_ONCE(node->ma64.meta.end);
+	return ma_data_end_fallback(node, mt, min, max);
 }
 
 /*
@@ -8612,24 +8755,24 @@ static noinline int mas_prev_node(struct ma_state *mas, u64 limit)
 	min = mas->min;
 	while (level > 1) {
 		level--;
-		slots = ma_slots(node, mt);
+		slots = ma_internal_slots(node, mt);
 		/* The child's minimum, from this node's pivot before it. */
 		if (offset)
-			min += ma_delta(node, mt, offset - 1) + 1;
+			min += ma_node_delta(node, mt, offset - 1) + 1;
 		mas->node = mas_slot(mas, slots, offset);
 		if (unlikely(ma_dead_node(node)))
 			return 1;
 
 		mt = mas_node_type(mas, mas->node);
 		node = mas_mn(mas);
-		offset = ma_data_end(node, mt, min, max);
+		offset = ma_internal_end(node, mt, min, max);
 		if (unlikely(ma_dead_node(node)))
 			return 1;
 	}
 
-	slots = ma_slots(node, mt);
+	slots = ma_internal_slots(node, mt);
 	if (likely(offset))
-		min += ma_delta(node, mt, offset - 1) + 1;
+		min += ma_node_delta(node, mt, offset - 1) + 1;
 	mas->node = mas_slot(mas, slots, offset);
 	if (unlikely(ma_dead_node(node)))
 		return 1;
@@ -9039,13 +9182,13 @@ static noinline int mas_next_node(struct ma_state *mas, struct maple_node *node,
 		level++;
 		node = mas_mn(mas);
 		mt = mas_node_type(mas, mas->node);
-		node_end = ma_data_end(node, mt, mas->min, mas->max);
+		node_end = ma_internal_end(node, mt, mas->min, mas->max);
 		if (unlikely(ma_dead_node(node)))
 			return 1;
 
 	} while (unlikely(mas->offset == node_end));
 
-	slots = ma_slots(node, mt);
+	slots = ma_internal_slots(node, mt);
 	mas->offset++;
 	enode = mas_slot(mas, slots, mas->offset);
 	if (unlikely(ma_dead_node(node)))
@@ -9062,14 +9205,14 @@ static noinline int mas_next_node(struct ma_state *mas, struct maple_node *node,
 		node = mas_mn(mas);
 		node_min = min;
 		mt = mas_node_type(mas, mas->node);
-		slots = ma_slots(node, mt);
+		slots = ma_internal_slots(node, mt);
 		enode = mas_slot(mas, slots, 0);
 		if (unlikely(ma_dead_node(node)))
 			return 1;
 	}
 
 	if (mas->offset < mt_pivots[mt])
-		mas->max = ma_pivot(node, mt, mas->offset, node_min);
+		mas->max = node_min + ma_node_delta(node, mt, mas->offset);
 	tmp = mte_to_node(enode);
 	mt = mas_node_type(mas, enode);
 	if (mas_leaf_read_seq_end(mas, node, tmp, mt, min, mas->max, &mas->end))
@@ -11124,6 +11267,156 @@ out:
 }
 EXPORT_SYMBOL_GPL(mas_store_gfp);
 
+static noinline void mas_wr_store_fallback(struct ma_wr_state *wr_mas)
+{
+	mas_wr_store_entry(wr_mas);
+}
+
+static __always_inline void
+ma_wr_slot_store_alloc_leaf(struct ma_wr_state *wr_mas, bool is32)
+{
+	struct ma_state *mas = wr_mas->mas;
+	unsigned char offset = mas->offset;
+	void __rcu **slots = wr_mas->slots;
+	struct maple_metadata *meta = is32 ? &wr_mas->node->mr32.meta :
+					     &wr_mas->node->mr64.meta;
+	unsigned char dst = offset;
+	bool gap = false;
+	bool in_rcu = mt_in_rcu(mas->tree);
+	bool expand = wr_mas->offset_end - offset != 1;
+	struct ma_seq_guard g = { };
+	u64 piv0, d0, d1 = 0;
+
+	MAS_WR_BUG_ON(wr_mas,
+		      in_rcu && !ma_wr_can_inplace_rcu_type(mas, wr_mas->type,
+							    mas->end));
+
+	gap |= !wr_mas->content;
+	gap |= !mt_slot_locked(mas->tree, slots, offset + 1);
+	if (unlikely(expand))
+		gap |= !mt_slot_locked(mas->tree, slots, offset + 2);
+
+	if (mas->index > wr_mas->r_min)
+		dst++;
+	piv0 = (!expand && dst == offset) ? mas->last : mas->index - 1;
+	ma_warn_pivot(wr_mas->type, mas->min, piv0);
+	d0 = piv0 - mas->min;
+	if (unlikely(expand)) {
+		ma_warn_pivot(wr_mas->type, mas->min, mas->last);
+		d1 = mas->last - mas->min;
+	}
+
+	if (in_rcu)
+		g = ma_seq_write_begin(meta, offset);
+
+	rcu_assign_pointer(slots[dst], wr_mas->entry);
+	if (is32) {
+		WRITE_ONCE(wr_mas->pivots32[offset], (u32)d0);
+		if (expand)
+			WRITE_ONCE(wr_mas->pivots32[offset + 1], (u32)d1);
+	} else {
+		WRITE_ONCE(wr_mas->pivots[offset], d0);
+		if (expand)
+			WRITE_ONCE(wr_mas->pivots[offset + 1], d1);
+	}
+
+	mas->offset = dst;
+	if (in_rcu)
+		ma_seq_write_end(mas, g);
+
+	trace_ma_write(TP_FCT, mas, 0, wr_mas->entry);
+	if (unlikely(!wr_mas->entry || gap))
+		mas_wr_update_parents_out(wr_mas, 0);
+}
+
+static __always_inline void
+mas_store_prealloc_alloc_leaf(struct ma_wr_state *wr_mas, bool is32)
+{
+	struct ma_state *mas = wr_mas->mas;
+	struct maple_node *node = mas_mn(mas);
+	struct maple_metadata *meta = is32 ? &node->mr32.meta :
+					     &node->mr64.meta;
+	u64 rel = mas->index - mas->min;
+	unsigned char offset = mas->offset;
+	unsigned char count;
+
+	BUILD_BUG_ON(offsetof(struct maple_range_32, pivot) !=
+		     offsetof(struct maple_range_64, pivot));
+
+	wr_mas->node = node;
+	if (is32) {
+		u32 *pivots = node->mr32.pivot;
+		u32 span = mas->max - mas->min;
+
+		wr_mas->type = maple_leaf_32;
+		wr_mas->slots = node->mr32.slot;
+		wr_mas->pivots32 = pivots;
+		count = READ_ONCE(pivots[MAPLE_RANGE32_SLOTS - 2]) < span ?
+			MAPLE_RANGE32_SLOTS - 1 : READ_ONCE(meta->end);
+		while (offset < count && rel > pivots[offset])
+			offset++;
+		wr_mas->r_max = offset < count ?
+				mas->min + pivots[offset] : mas->max;
+		wr_mas->r_min = offset ?
+				mas->min + pivots[offset - 1] + 1 : mas->min;
+	} else {
+		u64 *pivots = node->mr64.pivot;
+		u64 span = mas->max - mas->min;
+
+		wr_mas->type = maple_leaf_64;
+		wr_mas->slots = node->mr64.slot;
+		wr_mas->pivots = pivots;
+		count = READ_ONCE(pivots[MAPLE_RANGE64_SLOTS - 2]) < span ?
+			MAPLE_RANGE64_SLOTS - 1 : READ_ONCE(meta->end);
+		while (offset < count && rel > pivots[offset])
+			offset++;
+		wr_mas->r_max = offset < count ?
+				mas->min + pivots[offset] : mas->max;
+		wr_mas->r_min = offset ?
+				mas->min + pivots[offset - 1] + 1 : mas->min;
+	}
+	mas->end = count;
+	mas->offset = offset;
+	wr_mas->offset_end = offset;
+
+	if (mas->store_type != wr_spanning_store) {
+		wr_mas->content = mas_slot_locked(mas, wr_mas->slots, offset);
+		if (likely(mas->last <= mas->max)) {
+			if (likely(mas->last <= wr_mas->r_max)) {
+				wr_mas->end_piv = wr_mas->r_max;
+			} else {
+				unsigned char eo = offset;
+				u64 last_rel = mas->last - mas->min;
+
+				if (is32) {
+					u32 *piv = wr_mas->pivots32;
+
+					while (eo < count && last_rel > piv[eo])
+						eo++;
+					wr_mas->end_piv = eo < count ?
+						mas->min + piv[eo] : mas->max;
+				} else {
+					u64 *piv = wr_mas->pivots;
+
+					while (eo < count && last_rel > piv[eo])
+						eo++;
+					wr_mas->end_piv = eo < count ?
+						mas->min + piv[eo] : mas->max;
+				}
+				wr_mas->offset_end = eo;
+			}
+		}
+	}
+
+	trace_ma_write(TP_FCT, mas, 0, wr_mas->entry);
+	if (likely(mas->store_type == wr_slot_store))
+		ma_wr_slot_store_alloc_leaf(wr_mas, is32);
+	else if (mas->store_type == wr_exact_fit)
+		ma_wr_exact_fit(wr_mas, false, false, false);
+	else
+		mas_wr_store_fallback(wr_mas);
+}
+
 /**
  * mas_store_prealloc() - Store a value into the tree using memory
  * preallocated in the maple state.
@@ -11140,6 +11433,16 @@ void mas_store_prealloc(struct ma_state *mas, void *entry)
 		goto store;
 	}
 
+	if (likely(mas->tree_type == MAPLE_TYPE_ALLOC)) {
+		unsigned char base = mte_base_type(mas->node);
+
+		if (base == maple_leaf_32 || base == maple_leaf_64) {
+			mas_store_prealloc_alloc_leaf(&wr_mas,
+						      base == maple_leaf_32);
+			goto done;
+		}
+	}
+
 	mas_wr_walk_descend(&wr_mas);
 	if (mas->store_type != wr_spanning_store) {
 		/* set wr_mas->content to current slot */
@@ -11150,7 +11453,8 @@ void mas_store_prealloc(struct ma_state *mas, void *entry)
 
 store:
 	trace_ma_write(TP_FCT, mas, 0, entry);
-	mas_wr_store_entry(&wr_mas);
+	mas_wr_store_fallback(&wr_mas);
+done:
 	MAS_WR_BUG_ON(&wr_mas, mas_is_err(mas));
 	mas_destroy(mas);
 }
